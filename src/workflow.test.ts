@@ -1,3 +1,7 @@
+import "./workflow-regression.test.js";
+import "./guardrails.test.js";
+import "./cli.test.js";
+import "./evaluation.test.js";
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";

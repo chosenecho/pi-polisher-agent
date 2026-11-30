@@ -1,4 +1,5 @@
 import type { GlossaryEntry } from "./glossary.js";
+import { escapePromptData } from "./prompt-data.js";
 
 export type FidelityAlertCode =
   | "compression_too_high"
@@ -77,18 +78,15 @@ const IGNORED_LATIN_WORDS = new Set([
   "okay",
 ]);
 
-const DIGIT_TO_ZH: Record<string, string> = {
-  "0": "零",
-  "1": "一",
-  "2": "二",
-  "3": "三",
-  "4": "四",
-  "5": "五",
-  "6": "六",
-  "7": "七",
-  "8": "八",
-  "9": "九",
-};
+const ZH_DIGITS = "零一二三四五六七八九";
+const ZH_NUMBER = "零〇一二两三四五六七八九十百千万亿";
+// Capture whole units: matching just the first letter would equate ms and m.
+const NUMERIC_UNIT = "(?:[%％]|[a-zA-Zµμ°]+(?:/[a-zA-Zµμ°]+)?|毫秒|微秒|纳秒|分钟|小时|公里|千米|厘米|毫米|公斤|千克|万元|亿元|万|亿|元|秒|米|克|年|月|日|天|周|个|件|次|人|项|台|套|份|倍|岁|度|分)";
+
+interface NumericAnchor {
+  text: string;
+  key: string;
+}
 
 /**
  * 零模型成本的确定性保真预检：
@@ -131,12 +129,9 @@ export function runFidelityChecks(
   const originalNumbers = extractNumericTokens(originalText);
   const draftNumbers = extractNumericTokens(draftText);
 
-  const missingNumbers = originalNumbers.filter(
-    (token) => !hasNumericEquivalent(token, draftText, draftNumbers),
-  );
-  const addedNumbers = draftNumbers.filter(
-    (token) => !hasNumericEquivalent(token, originalText, originalNumbers),
-  );
+  // Consume each occurrence once; one surviving value must not hide a deletion elsewhere.
+  const missingNumbers = unmatchedNumericAnchors(originalNumbers, draftNumbers);
+  const addedNumbers = unmatchedNumericAnchors(draftNumbers, originalNumbers);
 
   if (missingNumbers.length > 0) {
     alerts.push({
@@ -222,7 +217,7 @@ export function formatFidelityChecksForReview(report: FidelityCheckReport | unde
   const lines = [
     "<automated_checks>",
     "以下是程序自动预检发现的潜在漂移风险线索，请对照原文与润色稿逐项核实（属合理书面化或口误纠错可放行，确属遗漏/篡改/泄漏必须判不通过）：",
-    ...report.alerts.map((alert, idx) => `${idx + 1}. [${alert.code}] ${alert.message}`),
+    ...report.alerts.map((alert, idx) => `${idx + 1}. [${alert.code}] ${escapePromptData(alert.message)}`),
     "</automated_checks>",
   ];
   return lines.join("\n");
@@ -237,72 +232,106 @@ function countEffectiveChars(text: string, stripFillers: boolean): number {
   return stripped.length;
 }
 
-function extractNumericTokens(text: string): string[] {
-  const matches = text.match(/\d+(?:[.:]\d+)?%?(?:[kKmMwW万亿])?/g) ?? [];
-  return [...new Set(matches)];
+function extractNumericTokens(text: string): NumericAnchor[] {
+  const integer = `[0-9${ZH_NUMBER}]+`;
+  const clock = `${integer}\\s*[点时](?:\\s*${integer}\\s*分)?(?![0-9${ZH_NUMBER}])`;
+  const pattern = new RegExp(
+    `([+＋\\-−负正]?)([0-9]+(?:[:：][0-9]+){1,2}|${clock}|[0-9]+(?:\\.[0-9]+)*|[${ZH_NUMBER}]+)(?:[ \\t]*(${NUMERIC_UNIT}))?`,
+    "g",
+  );
+  const anchors: NumericAnchor[] = [];
+  for (const match of text.matchAll(pattern)) {
+    const raw = match[0];
+    const sign = /[-−负]/.test(match[1]) ? "-" : "";
+    let value = match[2].replace(/\s/g, "");
+    let unit = (match[3] ?? "").replace("％", "%");
+    // The greedy Chinese token includes magnitude characters. Split a single
+    // suffix only when its coefficient fits our existing 0–99 conversion.
+    const magnitude = value.match(/^(.+)([万亿])$/);
+    if (magnitude && normalizeNumber(magnitude[1]) !== undefined) {
+      value = magnitude[1];
+      unit = magnitude[2] + unit;
+    }
+    const start = match.index;
+    const end = start + raw.length;
+    // Bare Chinese numerals embedded in words (一直、一般) are ambiguous.
+    // Still consume the complete run, so 十三 can never expose a matching 三.
+    if (/^[零〇一二两三四五六七八九十百千万亿]+$/.test(value) && !unit) {
+      const before = text[start - 1] ?? "";
+      const after = text[end] ?? "";
+      if ((/\p{Script=Han}/u.test(before) && before !== "第") || /\p{Script=Han}/u.test(after)) {
+        continue;
+      }
+    }
+    const timeKey = !sign && !unit ? normalizeClock(value) : undefined;
+    const prefix = text.slice(Math.max(0, start - 32), start);
+    const versionContext = /(?:版本(?:号)?|version|\bv)\s*[:：=]?\s*$/i.test(prefix);
+    const quantityContext = /(?:比例|比率|数值|数量|金额|价格|温度|长度|重量|延迟)\s*[:：=]?\s*$/.test(prefix);
+    // Dots can separate version components. Preserve exact spelling unless
+    // a unit or explicit quantity context makes a single dot a decimal point.
+    const exactDotted = value.includes(".") &&
+      (versionContext || value.split(".").length > 2 || (!unit && !quantityContext));
+    const number = exactDotted ? value : normalizeNumber(value);
+    anchors.push({
+      text: raw,
+      key: timeKey ?? `number:${sign}${number ?? value}:${unit}`,
+    });
+  }
+  return anchors;
 }
 
-function hasNumericEquivalent(
-  token: string,
-  targetText: string,
-  targetTokens: readonly string[],
-): boolean {
-  const lowerToken = token.toLowerCase();
-  if (targetTokens.some((t) => t.toLowerCase() === lowerToken)) {
-    return true;
+function unmatchedNumericAnchors(
+  source: readonly NumericAnchor[],
+  target: readonly NumericAnchor[],
+): string[] {
+  const remaining = new Map<string, number>();
+  for (const anchor of target) {
+    remaining.set(anchor.key, (remaining.get(anchor.key) ?? 0) + 1);
   }
-
-  // 时间格式兼容：例如 "9" 与 "9:00" / "09:00"
-  const pureDigits = token.replace(/^0+(?=\d)/, "");
-  if (/^\d+$/.test(pureDigits)) {
-    if (
-      targetTokens.some((t) => {
-        const normalized = t.replace(/^0+(?=\d)/, "");
-        return normalized === pureDigits || normalized === `${pureDigits}:00`;
-      })
-    ) {
-      return true;
-    }
-
-    // 简单中文数字等价兼容（0~99，避免把“3个”→“三个”误报为丢数字）
-    const zhForms = numberToChineseVariants(Number(pureDigits));
-    if (zhForms.some((zh) => targetText.includes(zh))) {
-      return true;
+  const unmatched: string[] = [];
+  for (const anchor of source) {
+    const count = remaining.get(anchor.key) ?? 0;
+    if (count > 0) {
+      remaining.set(anchor.key, count - 1);
+    } else {
+      unmatched.push(anchor.text);
     }
   }
-
-  // 反向时间格式兼容："9:00" ↔ "9点" / "九点"
-  const timeMatch = token.match(/^0?(\d{1,2}):00$/);
-  if (timeMatch) {
-    const hour = timeMatch[1];
-    if (targetTokens.includes(hour)) {
-      return true;
-    }
-    const zhHours = numberToChineseVariants(Number(hour));
-    if (zhHours.some((zh) => targetText.includes(zh))) {
-      return true;
-    }
-  }
-
-  return false;
+  return unmatched;
 }
 
-function numberToChineseVariants(num: number): string[] {
-  if (!Number.isInteger(num) || num < 0 || num > 99) {
-    return [];
+function normalizeNumber(value: string): string | undefined {
+  if (/^\d+(?:\.\d+)?$/.test(value)) {
+    // String normalization avoids rounding large integers or long decimals.
+    const [integer, fraction = ""] = value.split(".");
+    const decimals = fraction.replace(/0+$/, "");
+    return integer.replace(/^0+(?=\d)/, "") + (decimals ? `.${decimals}` : "");
   }
-  if (num < 10) {
-    const base = DIGIT_TO_ZH[String(num)];
-    return num === 2 ? [base, "两"] : [base];
+  const zh = value.replace(/〇/g, "零").replace(/两/g, "二");
+  if (/^[零一二三四五六七八九]$/.test(zh)) {
+    return String(ZH_DIGITS.indexOf(zh));
   }
-  const tens = Math.floor(num / 10);
-  const ones = num % 10;
-  const onesStr = ones === 0 ? "" : DIGIT_TO_ZH[String(ones)];
-  if (tens === 1) {
-    return [`十${onesStr}`, `一十${onesStr}`];
+  // Deliberately limit conversion to complete 0–99 tokens; larger/ambiguous
+  // Chinese forms remain opaque anchors for the reviewer to interpret.
+  const tens = zh.match(/^([一二三四五六七八九]?)十([一二三四五六七八九]?)$/);
+  if (tens) {
+    return String((tens[1] ? ZH_DIGITS.indexOf(tens[1]) : 1) * 10 +
+      (tens[2] ? ZH_DIGITS.indexOf(tens[2]) : 0));
   }
-  const tensStr = DIGIT_TO_ZH[String(tens)];
-  return [`${tensStr}十${onesStr}`];
+  return undefined;
+}
+
+function normalizeClock(value: string): string | undefined {
+  const colon = value.match(/^(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?$/);
+  const spoken = value.match(/^(.+?)[点时](?:(.+?)分)?$/);
+  if (!colon && !spoken) return undefined;
+  const hour = Number(colon?.[1] ?? normalizeNumber(spoken![1]));
+  const minute = Number(colon?.[2] ?? (spoken![2] ? normalizeNumber(spoken![2]) : "0"));
+  const second = Number(colon?.[3] ?? "0");
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23 ||
+      !Number.isInteger(minute) || minute < 0 || minute > 59 ||
+      !Number.isInteger(second) || second < 0 || second > 59) return undefined;
+  return `clock:${hour}:${minute}:${second}`;
 }
 
 function extractLatinTerms(text: string): string[] {

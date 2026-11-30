@@ -7,6 +7,10 @@
 ## [Unreleased]
 
 ### 新增与完善
+- 修复依赖锁文件与 manifest 漂移，新增 Node 24 clean-install CI。
+- 新增运行状态、严格交付、JSON 报告、取消传播和整次累计用量；截断输出按执行失败处理。
+- 未通过或未评审分块的衔接上文回退原稿，数据区域统一封装；可选跨块复核与有界联合返工，保留来源区域映射。
+- 修复数值预检的符号、完整单位、中文 token、重复次数和时间等价判断；新增离线回归与显式语义评测入口。
 - 新增 [AGENTS.md](AGENTS.md)，记录面向 AI Coding Agent 的核心不变量、平台注意项与按需文档索引。
 - 新增 [docs/troubleshooting.md](docs/troubleshooting.md)，覆盖分块与保真调优、预检告警解读、Windows 多行输入注意项与端点排障。
 - 新增 [CONTRIBUTING.md](CONTRIBUTING.md)、[CHANGELOG.md](CHANGELOG.md) 与 [glossary.example.txt](glossary.example.txt) 术语表示例模板。
