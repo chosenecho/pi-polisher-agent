@@ -11,8 +11,17 @@ export interface TextChunk {
   index: number;
   /** 总分块数 */
   total: number;
-  /** 本块原始文本 */
+  /** 本块原始文本（CRLF 规范为 LF） */
   text: string;
+  /** 在传入原稿中的起始位置，包含；保留原始分隔符以供联合返工。 */
+  sourceStart: number;
+  /** 在传入原稿中的结束位置，不包含。 */
+  sourceEnd: number;
+}
+
+interface SourceRange {
+  sourceStart: number;
+  sourceEnd: number;
 }
 
 /**
@@ -29,68 +38,78 @@ export function parseChunkSize(raw: number | string | undefined): number {
   return value;
 }
 
-/**
- * 将长篇 ASR 转录稿按自然段与句末标点切分为语义完整的分块，
- * 避免长文单次送入模型导致的隐式摘要、中段遗漏与返工成本放大。
- */
-export function splitTranscriptIntoChunks(
-  rawText: string,
-  options: ChunkOptions = {},
-): TextChunk[] {
-  const normalized = rawText.replace(/\r\n/g, "\n").trim();
-  if (!normalized) {
-    return [];
-  }
-
+/** 按语义边界分块，同时保留每块在原稿中的位置，避免联合返工改变原始证据。 */
+export function splitTranscriptIntoChunks(rawText: string, options: ChunkOptions = {}): TextChunk[] {
+  const whole = trimRange(rawText, { sourceStart: 0, sourceEnd: rawText.length });
+  if (whole.sourceStart === whole.sourceEnd) return [];
   const maxChars = parseChunkSize(options.maxChunkChars);
+  const normalized = rawText.slice(whole.sourceStart, whole.sourceEnd).replace(/\r\n/g, "\n");
+  let ranges: SourceRange[];
   if (maxChars === 0 || normalized.length <= maxChars) {
-    return [{ index: 1, total: 1, text: normalized }];
-  }
-
-  // 优先按空行分段；若无空行则按单换行分段
-  const rawParagraphs = /\n\s*\n/.test(normalized)
-    ? normalized.split(/\n\s*\n+/)
-    : normalized.split(/\n+/);
-
-  const units: string[] = [];
-  for (const para of rawParagraphs) {
-    const trimmed = para.trim();
-    if (!trimmed) continue;
-    if (trimmed.length <= maxChars) {
-      units.push(trimmed);
-    } else {
-      units.push(...splitOversizedParagraph(trimmed, maxChars));
+    ranges = [whole];
+  } else {
+    // Prefix lengths make repeated packing checks O(1), including CRLF normalization.
+    const normalizedOffsets = new Uint32Array(rawText.length + 1);
+    for (let i = 0; i < rawText.length; i++) {
+      normalizedOffsets[i + 1] = normalizedOffsets[i] + (rawText[i] === "\n" && rawText[i - 1] === "\r" ? 0 : 1);
     }
+    const paragraphDelimiter = /\n\s*\n/.test(normalized) ? /\r?\n\s*\n+/g : /\r?\n+/g;
+    const units = splitSourceRange(rawText, whole, paragraphDelimiter).flatMap((paragraph) => {
+      if (rangeLength(normalizedOffsets, paragraph) <= maxChars) return [paragraph];
+      const sentences = packRanges(normalizedOffsets, splitSourceRange(rawText, paragraph, /(?<=[。！？!?;；])/g), maxChars);
+      return sentences.flatMap((sentence) => {
+        if (rangeLength(normalizedOffsets, sentence) <= maxChars) return [sentence];
+        const clauses = packRanges(normalizedOffsets, splitSourceRange(rawText, sentence, /(?<=[，,、：:])|\s+/g), maxChars);
+        return clauses.flatMap((clause) => {
+          if (rangeLength(normalizedOffsets, clause) <= maxChars) return [clause];
+          const pieces: SourceRange[] = [];
+          for (let start = clause.sourceStart; start < clause.sourceEnd; start += maxChars) {
+            pieces.push(trimRange(rawText, { sourceStart: start, sourceEnd: Math.min(start + maxChars, clause.sourceEnd) }));
+          }
+          return pieces.filter((piece) => piece.sourceStart < piece.sourceEnd);
+        });
+      });
+    });
+    ranges = packRanges(normalizedOffsets, units, maxChars);
   }
-
-  const grouped: string[] = [];
-  let current = "";
-
-  for (const unit of units) {
-    if (!current) {
-      current = unit;
-      continue;
-    }
-
-    const separator = "\n\n";
-    if (current.length + separator.length + unit.length <= maxChars) {
-      current = `${current}${separator}${unit}`;
-    } else {
-      grouped.push(current);
-      current = unit;
-    }
-  }
-
-  if (current) {
-    grouped.push(current);
-  }
-
-  const total = grouped.length;
-  return grouped.map((text, idx) => ({
-    index: idx + 1,
-    total,
-    text,
+  return ranges.map((range, index) => ({
+    ...range, index: index + 1, total: ranges.length,
+    text: rawText.slice(range.sourceStart, range.sourceEnd).replace(/\r\n/g, "\n"),
   }));
+}
+
+function trimRange(text: string, range: SourceRange): SourceRange {
+  const raw = text.slice(range.sourceStart, range.sourceEnd);
+  const sourceStart = range.sourceStart + raw.length - raw.trimStart().length;
+  return { sourceStart, sourceEnd: sourceStart + raw.trim().length };
+}
+
+function rangeLength(normalizedOffsets: Uint32Array, range: SourceRange): number {
+  // All ranges are trimmed, so neither endpoint lies inside a CRLF pair.
+  return normalizedOffsets[range.sourceEnd] - normalizedOffsets[range.sourceStart];
+}
+
+function splitSourceRange(text: string, range: SourceRange, delimiter: RegExp): SourceRange[] {
+  const ranges: SourceRange[] = [];
+  let start = range.sourceStart;
+  for (const match of text.slice(range.sourceStart, range.sourceEnd).matchAll(delimiter)) {
+    const end = range.sourceStart + match.index;
+    ranges.push(trimRange(text, { sourceStart: start, sourceEnd: end }));
+    start = end + match[0].length;
+  }
+  ranges.push(trimRange(text, { sourceStart: start, sourceEnd: range.sourceEnd }));
+  return ranges.filter((part) => part.sourceStart < part.sourceEnd);
+}
+
+function packRanges(normalizedOffsets: Uint32Array, ranges: readonly SourceRange[], maxChars: number): SourceRange[] {
+  const packed: SourceRange[] = [];
+  for (const range of ranges) {
+    const previous = packed.at(-1);
+    const merged = previous && { sourceStart: previous.sourceStart, sourceEnd: range.sourceEnd };
+    if (merged && rangeLength(normalizedOffsets, merged) <= maxChars) packed[packed.length - 1] = merged;
+    else packed.push(range);
+  }
+  return packed;
 }
 
 /**
@@ -139,63 +158,9 @@ export function extractTailContext(
   return joined;
 }
 
-function splitOversizedParagraph(paragraph: string, maxChars: number): string[] {
-  // 一级切分：强句末标点
-  const sentences = splitByDelimiter(paragraph, /(?<=[。！？!?;；])/);
-  const chunks = packSegments(sentences, maxChars);
-
-  const result: string[] = [];
-  for (const chunk of chunks) {
-    if (chunk.length <= maxChars) {
-      result.push(chunk);
-      continue;
-    }
-    // 二级切分：弱停顿标点或空格（适配无句号的长 ASR 转录流）
-    const clauses = splitByDelimiter(chunk, /(?<=[，,、：:])|\s+/);
-    const packedClauses = packSegments(clauses, maxChars);
-    for (const piece of packedClauses) {
-      if (piece.length <= maxChars) {
-        result.push(piece);
-      } else {
-        // 兜底硬切：完全无标点无空格的超长串
-        for (let offset = 0; offset < piece.length; offset += maxChars) {
-          result.push(piece.slice(offset, offset + maxChars).trim());
-        }
-      }
-    }
-  }
-
-  return result.filter((item) => item.length > 0);
-}
-
 function splitByDelimiter(text: string, pattern: RegExp): string[] {
   return text
     .split(pattern)
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
-}
-
-function packSegments(segments: readonly string[], maxChars: number): string[] {
-  const packed: string[] = [];
-  let current = "";
-
-  for (const seg of segments) {
-    if (!current) {
-      current = seg;
-      continue;
-    }
-    const needsSpace = /^[A-Za-z0-9]/.test(seg) && /[A-Za-z0-9]$/.test(current);
-    const glue = needsSpace ? " " : "";
-    if (current.length + glue.length + seg.length <= maxChars) {
-      current = `${current}${glue}${seg}`;
-    } else {
-      packed.push(current);
-      current = seg;
-    }
-  }
-
-  if (current) {
-    packed.push(current);
-  }
-  return packed;
 }

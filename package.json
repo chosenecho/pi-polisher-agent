@@ -9,6 +9,7 @@
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
+    "eval": "tsx src/eval.ts",
     "test": "tsx --test src/workflow.test.ts"
   },
   "dependencies": {

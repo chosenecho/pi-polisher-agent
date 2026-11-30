@@ -1,4 +1,6 @@
-import "dotenv/config";
+import { basename, dirname, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { realpath } from "node:fs/promises";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readFile, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
@@ -18,6 +20,7 @@ import {
   polishText,
   type ChunkPolishResult,
   type PolishLoopEvent,
+  type PolishResult,
 } from "./workflow.js";
 
 interface CliArgs {
@@ -28,6 +31,9 @@ interface CliArgs {
   model?: string;
   thinking?: ThinkingLevel;
   review: boolean;
+  strict: boolean;
+  report?: string;
+  boundaryReview: boolean;
   guardrails: boolean;
   maxAttempts: number;
   chunkSize: number;
@@ -61,6 +67,8 @@ function requireOptionValue(argv: string[], index: number, flag: string): string
 function parseArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
     review: true,
+    strict: false,
+    boundaryReview: false,
     guardrails: true,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
     chunkSize: DEFAULT_CHUNK_SIZE,
@@ -80,6 +88,15 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case "--list-skills":
         result.listSkills = true;
+        break;
+      case "--strict":
+        result.strict = true;
+        break;
+      case "--report":
+        result.report = requireOptionValue(argv, ++i, arg);
+        break;
+      case "--boundary-review":
+        result.boundaryReview = true;
         break;
       case "--no-review":
         result.review = false;
@@ -172,6 +189,9 @@ function printHelp(): void {
   -s, --style <names>           --skill 的兼容别名（传 default/none/off 表示不叠加额外风格）
       --skills-dir <dir>        指定自定义 Skill 目录（默认读取项目内 skills/）
       --list-skills             列出当前所有可用的附加风格 Skill
+      --strict                  needs_review 时退出 2，不输出正文或覆盖结果文件
+      --report <path>           保存 JSON 审计报告（严格模式失败时也保留）
+      --boundary-review         额外评审相邻分块衔接处
       --no-review               关闭评审 Agent 闭环，退化为单轮流式直出
       --no-guardrails           关闭评审前的确定性保真预检（默认开启）
       --max-attempts <n>        单块最大润色轮次（默认 ${DEFAULT_MAX_ATTEMPTS}）
@@ -286,7 +306,7 @@ function printFailedChunksReport(
 
   if (totalChunks === 1) {
     stderr.write(
-      `[人工复核提示] 已达最大润色轮次（${maxAttempts} 轮），仍未通过保真评审，以下输出最后一轮修订稿。\n`,
+      `[人工复核提示] 已达最大润色轮次（${maxAttempts} 轮），仍未通过保真评审，请人工复核最后一轮修订稿。\n`,
     );
     return;
   }
@@ -304,9 +324,17 @@ function printFailedChunksReport(
   }
 }
 
+function printBoundaryReviews(reviews: PolishResult["boundaryReviews"]): void {
+  for (const boundary of reviews.filter((item) => !item.resolved)) {
+    stderr.write(`[衔接复核] 来源分块 ${boundary.chunkIndices.join(", ")}：${boundary.review.summary}\n`);
+    for (const issue of boundary.review.issues) stderr.write(`  - ${issue}\n`);
+  }
+}
+
 async function resolveReviewerConfig(
   args: CliArgs,
   polisherConfig: ResolvedModelConfig,
+  resolveConfig = resolveModelConfig,
 ): Promise<ResolvedModelConfig> {
   const reviewProvider = args.reviewProvider ?? process.env.REVIEW_PROVIDER;
   const reviewModel = args.reviewModel ?? process.env.REVIEW_MODEL;
@@ -323,7 +351,7 @@ async function resolveReviewerConfig(
     };
   }
 
-  return resolveModelConfig({
+  return resolveConfig({
     provider: reviewProvider,
     modelId: reviewModel,
     thinkingLevel: reviewThinking,
@@ -362,8 +390,10 @@ async function runInteractive(
   initialMaxAttempts: number,
   initialChunkSize: number,
   skillsDir?: string,
-): Promise<void> {
-  const rl = createInterface({ input, output });
+  delivery?: CliArgs,
+  polish = polishText,
+): Promise<number> {
+  const rl = createInterface({ input, output: stderr });
   let activeSkills = [...initialSkills];
   let activeGlossary = [...initialGlossary];
   let reviewEnabled = initialReview;
@@ -424,6 +454,7 @@ async function runInteractive(
           continue;
         }
         try {
+          if (delivery) await validateReportPath({ ...delivery, glossaryPath: arg });
           activeGlossary = await loadGlossaryFile(arg);
           stderr.write(`已加载术语表（${activeGlossary.length} 条）：${arg}\n\n`);
         } catch (error) {
@@ -485,8 +516,8 @@ async function runInteractive(
         continue;
       }
 
-      if (reviewEnabled) {
-        const result = await polishText(trimmed, {
+      if (reviewEnabled || delivery?.strict || delivery?.report || delivery?.boundaryReview || delivery?.output) {
+        const result = await polish(trimmed, {
           models: resolved.models,
           model: resolved.model,
           skills: activeSkills,
@@ -494,7 +525,8 @@ async function runInteractive(
           chunkSize,
           enableGuardrails: guardrailsEnabled,
           thinkingLevel: resolved.thinkingLevel,
-          review: true,
+          review: reviewEnabled,
+          boundaryReview: delivery?.boundaryReview,
           maxAttempts,
           reviewModels: reviewerConfig.models,
           reviewModel: reviewerConfig.model,
@@ -504,10 +536,18 @@ async function runInteractive(
         if (!result.passed) {
           printFailedChunksReport(result.failedChunks, result.chunks.length, maxAttempts);
         }
-        output.write(`润色> ${result.polishedText}\n\n`);
+        printBoundaryReviews(result.boundaryReviews);
+        if (delivery?.report) {
+          await writeFile(delivery.report, `${JSON.stringify(result, null, 2)}\n`, "utf-8");
+        }
+        if (delivery?.strict && result.status === "needs_review") {
+          stderr.write("[严格模式] 仍需人工复核，正文未交付。\n");
+          return 2;
+        }
+        output.write(`${result.polishedText}\n\n`);
+        if (delivery?.output) await writeFile(delivery.output, `${result.polishedText}\n`, "utf-8");
       } else {
-        output.write("润色> ");
-        await polishText(trimmed, {
+        await polish(trimmed, {
           models: resolved.models,
           model: resolved.model,
           skills: activeSkills,
@@ -523,30 +563,73 @@ async function runInteractive(
   } finally {
     rl.close();
   }
+  return 0;
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
+export interface CliDependencies {
+  resolveModelConfig?: typeof resolveModelConfig;
+  polishText?: typeof polishText;
+}
+
+async function canonicalPath(file: string): Promise<string> {
+  const absolute = resolve(file);
+  let canonical: string;
+  try {
+    canonical = await realpath(absolute);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const parent = dirname(absolute);
+    if (parent === absolute) throw error;
+    canonical = resolve(await canonicalPath(parent), basename(absolute));
+  }
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+async function validateReportPath(args: CliArgs): Promise<void> {
+  if (!args.report) return;
+  const report = await canonicalPath(args.report);
+  for (const [label, file] of [["输入", args.file], ["术语表", args.glossaryPath], ["输出", args.output]] as const) {
+    if (file && report === await canonicalPath(file)) {
+      throw new Error(`报告路径与${label}路径相同，请为 --report 指定独立文件。`);
+    }
+  }
+}
+
+export async function runCli(argv: string[], deps: CliDependencies = {}): Promise<number> {
+  try {
+    return await executeCli(argv, deps);
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    stderr.write(`错误：${message}\n`);
+    return 1;
+  }
+}
+
+async function executeCli(argv: string[], deps: CliDependencies): Promise<number> {
+  const args = parseArgs(argv);
+  const resolveConfig = deps.resolveModelConfig ?? resolveModelConfig;
+  const polish = deps.polishText ?? polishText;
   if (args.help) {
     printHelp();
-    return;
+    return 0;
   }
 
   if (args.listSkills) {
     await printAvailableSkills(args.skillsDir);
-    return;
+    return 0;
   }
 
+  await validateReportPath(args);
   const activeSkills = await loadSkills(args.skills, { skillsDir: args.skillsDir });
   const activeGlossary = args.glossaryPath ? await loadGlossaryFile(args.glossaryPath) : [];
 
-  const resolved = await resolveModelConfig({
+  const resolved = await resolveConfig({
     provider: args.provider,
     modelId: args.model,
     thinkingLevel: args.thinking,
   });
 
-  const reviewerConfig = await resolveReviewerConfig(args, resolved);
+  const reviewerConfig = await resolveReviewerConfig(args, resolved, resolveConfig);
 
   // 判断输入来源：文件 > 命令行参数 > 管道 stdin > 交互模式
   let rawText: string | undefined;
@@ -557,7 +640,7 @@ async function main(): Promise<void> {
   } else if (!input.isTTY) {
     rawText = await readStdinAll();
   } else {
-    await runInteractive(
+    return runInteractive(
       resolved,
       reviewerConfig,
       activeSkills,
@@ -567,8 +650,9 @@ async function main(): Promise<void> {
       args.maxAttempts,
       args.chunkSize,
       args.skillsDir,
+      args,
+      polish,
     );
-    return;
   }
 
   stderr.write(
@@ -576,7 +660,7 @@ async function main(): Promise<void> {
   );
 
   let streamed = false;
-  const result = await polishText(rawText, {
+  const result = await polish(rawText, {
     models: resolved.models,
     model: resolved.model,
     skills: activeSkills,
@@ -585,12 +669,13 @@ async function main(): Promise<void> {
     enableGuardrails: args.guardrails,
     thinkingLevel: resolved.thinkingLevel,
     review: args.review,
+    boundaryReview: args.boundaryReview,
     maxAttempts: args.maxAttempts,
     reviewModels: reviewerConfig.models,
     reviewModel: reviewerConfig.model,
     reviewThinkingLevel: reviewerConfig.thinkingLevel,
     onLoopEvent: args.review ? createLoopLogger(args.maxAttempts) : undefined,
-    onTextDelta: args.review
+    onTextDelta: args.review || args.strict
       ? undefined
       : (delta) => {
           streamed = true;
@@ -600,6 +685,16 @@ async function main(): Promise<void> {
 
   if (args.review && !result.passed) {
     printFailedChunksReport(result.failedChunks, result.chunks.length, args.maxAttempts);
+  }
+  printBoundaryReviews(result.boundaryReviews);
+  // Keep the audit report even when strict mode withholds the draft.
+  if (args.report) {
+    await writeFile(args.report, `${JSON.stringify(result, null, 2)}\n`, "utf-8");
+    stderr.write(`[报告] 已保存至 ${args.report}\n`);
+  }
+  if (args.strict && result.status === "needs_review") {
+    stderr.write("[严格模式] 仍需人工复核，正文未交付。\n");
+    return 2;
   }
 
   if (streamed) {
@@ -612,10 +707,10 @@ async function main(): Promise<void> {
     await writeFile(args.output, `${result.polishedText}\n`, "utf-8");
     stderr.write(`[完成] 润色结果已保存至 ${args.output}\n`);
   }
+  return 0;
 }
 
-main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  stderr.write(`错误：${message}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await import("dotenv/config");
+  process.exitCode = await runCli(process.argv.slice(2));
+}

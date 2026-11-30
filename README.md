@@ -7,6 +7,7 @@
 - **确定性保真预检（Guardrails）**：每轮润色后零模型成本自动核查有效字数压缩/膨胀比、数值与时间锚点、英文专名/缩写、上文重复泄漏、寒暄前缀与术语表未修正误识词，将高风险线索注入评审 Agent 逐条核实。
 - **专有名词术语锚点（Glossary）**：支持 `--glossary` 加载同音纠错映射与专名表，同步注入润色 Agent 与评审 Agent，确保整篇长稿术语统一。
 - **语义保真优先的双 AgentLoop 闭环**：基于 Pi 原生 `finishTurn` + `prepareNextTurnWithContext` 钩子驱动。独立评审 Agent 以「意思不漂移 = 一票否决」做**通过 / 不通过**二元判定；打回时回锚原始转录稿定点修订；超限未通过的分块会输出精准的人工复核定位清单。
+- **可审计交付**：运行状态区分 `passed`、`needs_review` 与 `unreviewed`；`--strict` 阻止交付待复核草稿，`--report` 保存 JSON 审计结果；`--boundary-review` 可选检查相邻块并进行有界联合返工。
 - **附加风格 Skill 可插拔**：在保真底线之上，按需叠加 `formal`、`concise`、`transcript`、`vivid` 或自定义 `SKILL.md`。
 
 > 注：旧包名 `@mariozechner/pi-agent-core` / `@mariozechner/pi-ai` 已官方弃用并迁移至 `@earendil-works/pi-agent-core` / `@earendil-works/pi-ai`。
@@ -30,6 +31,7 @@ flowchart TD
 - **[风格 Skill 使用与开发指南](docs/skills-guide.md)**：内置附加风格说明、多风格叠加规则，以及自定义 `SKILL.md` 编写规范。
 - **[CLI、环境变量与编程 API 参考手册](docs/api-and-cli.md)**：完整 CLI 参数、术语表文件格式、交互命令、环境变量优先级、TypeScript API 与离线测试说明。
 - **[实践调优与常见问题排查](docs/troubleshooting.md)**：分块调优、防漂移排查、确定性预检告警解读、Windows 多行输入与端点排障。
+- **[语义评测与人工判读](docs/evaluation.md)**：离线样例校验、显式模型评测和固定候选稿的二元评审检验。
 - **[贡献指南](CONTRIBUTING.md)** · **[变更日志](CHANGELOG.md)** · **[Agent 开发约定](AGENTS.md)**
 
 ## 项目结构
@@ -70,7 +72,7 @@ flowchart TD
 ### 1. 安装依赖
 
 ```bash
-npm install
+npm ci
 ```
 
 ### 2. 配置模型环境
@@ -103,11 +105,17 @@ npm run polish -- --skill formal --file meeting_asr.txt --output minutes.txt
 # 查看所有可用的附加风格 Skill
 npm run polish -- --list-skills
 
+# 严格交付：待人工复核时退出 2，不输出正文、不覆盖 --output；报告仍保存
+npm run polish -- --file raw_asr.txt --strict --boundary-review --report report.json --output polished.txt
+
+# 仅校验评测样例，不调用模型
+npm run eval
+
 # 关闭评审闭环，退化为单轮流式直出
 npm run polish -- --no-review "需要快速单轮直出的转录文本"
 
 # 管道模式（stderr 输出分块、预检与评审日志，stdout 仅输出最终定稿）
-cat raw_asr.txt | npm run polish -- --glossary glossary.txt > polished.txt
+node dist/index.js --file raw_asr.txt --glossary glossary.txt > polished.txt
 
 # 进入交互式模式（支持 /skills、/skill、/glossary、/chunk-size、/review、/max-attempts）
 npm run polish
@@ -151,7 +159,8 @@ const result = await polishText(rawTranscript, {
   },
 });
 
-console.log("全部分块通过：", result.passed, "未通过块数：", result.failedChunks.length);
+console.log("运行状态：", result.status, "未通过区域数：", result.failedChunks.length);
+console.log("整次用量：", result.totalUsage.total);
 console.log(result.polishedText);
 ```
 
@@ -164,3 +173,11 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+## 交付状态与使用边界
+
+默认保持兼容行为：评审次数用尽仍输出最后草稿，并在 stderr 列出问题。生产流水线可加 `--strict --report report.json`，依据退出码区分成功（0）、执行异常（1）和待人工复核（2）。`--no-review` 的状态为 `unreviewed`，严格模式仍按调用方明确关闭评审的选择交付；它并不表示语义已验收。避免用 shell 重定向保护已有文件：shell 会在程序启动前截断目标，请使用 `--output`。
+
+上一块仅在评审通过时提供润色稿上文，否则回退到原始转录稿末尾，并在提示词中说明来源。开启跨块复核后，每个原始边界最多触发一次联合返工，返工仍受 `maxAttempts` 限制。联合区域可能逐次扩大，最后复核新的拼接处；剩余问题标为 `needs_review`。`chunks` 保留原始分块记录，最终交付以 `regions` 的顺序和正文为准。
+
+数值预检保留正负号、完整单位和出现次数，中文数字在明确范围内规范化；主体归属互换、否定与条件关系仍需语义评审。提示词数据编码和来源标记用于减少材料被误当指令的机会，并不保证模型保真。润色或评审返回 `length` 会作为执行异常中止；请减小分块或提高输出上限后重试。

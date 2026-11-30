@@ -186,6 +186,8 @@ CLI 启动时会自动加载项目根目录的 `.env` 文件（通过 `dotenv/co
 | `systemPrompt` | `string` | `POLISHER_SYSTEM_PROMPT` | 自定义润色员基础角色系统提示词 |
 | `thinkingLevel` | `ThinkingLevel` | `"off"` | 润色 Agent 思考强度 |
 | `review` | `boolean` | `true` | 是否开启评审 Agent 闭环 |
+| `boundaryReview` | `boolean` | `false` | 相邻块复核、有界联合返工；要求开启评审 |
+| `signal` | `AbortSignal` | — | 取消润色、评审、后续分块和联合返工 |
 | `maxAttempts` | `number` | `3` | 单块最大润色轮次（须为 `>= 1` 的整数） |
 | `reviewModels` | `Models` | 同 `models` | 评审 Agent 使用的 `Models` 注册表 |
 | `reviewModel` | `Model<Api>` | 同 `model` | 评审 Agent 目标模型 |
@@ -211,6 +213,11 @@ type PolishLoopEvent =
 
 ```typescript
 interface PolishResult {
+  status: "passed" | "needs_review" | "unreviewed";
+  boundaryReviewEnabled: boolean;
+  boundaryReviews: BoundaryReview[]; // 含 initial / validation、review、usage、resolved
+  regions: PolishRegion[];         // 最终交付区域，含 sourceChunkIndices 和 result
+  totalUsage: { polish: Usage; review: Usage; total: Usage };
   originalText: string;            // 去除首尾空白后的原始输入
   polishedText: string;            // 全部分块合并后的最终定稿
   provider: string;                // 润色模型 Provider ID
@@ -219,11 +226,11 @@ interface PolishResult {
   glossaryCount: number;           // 本次注入的术语表条数
   attempts: number;                // 全部块累计执行的润色总轮次
   reviewEnabled: boolean;          // 是否开启了评审闭环
-  passed: boolean;                 // 是否全部分块均通过评审（关闭评审时恒为 true）
+  passed: boolean;                 // 兼容字段（deprecated）；关闭评审时仍为 true，请使用 status
   review?: ReviewResult;           // 最后一个分块的最终评审结论
   chunks: ChunkPolishResult[];     // 每个分块的原文、定稿、轮次与评审明细
-  failedChunks: ChunkPolishResult[]; // 未通过评审的分块清单（便于人工定点复核）
-  rounds: PolishRound[];           // 扁平化的各轮记录（含每轮 fidelityChecks 与 review）
+  failedChunks: ChunkPolishResult[]; // 最终未通过的区域；联合区域的原始块编号见 regions
+  rounds: PolishRound[];           // 含原块与联合返工所有轮次、fidelityChecks 和 review
   usage?: Usage;                   // 最后一个分块最后一轮的润色 Token 用量
   messages: AgentMessage[];        // 合并后的润色对话消息记录
 }
@@ -281,7 +288,7 @@ npm test
 npm run build
 ```
 
-自动化测试（`src/workflow.test.ts`，共 14 项）使用 `@earendil-works/pi-ai` 的 `fauxProvider` 覆盖：
+自动化测试（`src/workflow.test.ts` 统一导入工作流、数值、CLI 子进程及评测测试）使用 `@earendil-works/pi-ai` 的 `fauxProvider` 覆盖：
 - 基础角色系统提示词与单轮流式直出
 - 单个/多个附加风格 Skill 注入、去重与自定义目录加载
 - 双 AgentLoop 闭环：首轮通过、打回后第二轮修订通过、达 `maxAttempts` 停止
@@ -291,3 +298,21 @@ npm run build
 - `glossary` 文本/JSON 解析、去重合并与 XML 注入格式化
 - `guardrails` 6 类保真风险检出与中文数字/时间格式容错
 - 多块长转录稿全链路：滑动上文传递 + 术语表同注双 Agent + 预检告警喂给评审 + 回锚原文返工 + `failedChunks` 定位
+
+## 6. 严格交付、报告与跨块复核
+
+```bash
+node dist/index.js --file raw_asr.txt --strict --boundary-review --report report.json --output polished.txt
+```
+
+- `--strict`：`status=needs_review` 返回退出码 2，正文 stdout 为空，已有 `--output` 文件保持不变。关闭评审后的 `unreviewed` 按调用方选择交付，退出 0；工作流异常（含取消、空响应和输出截断）退出 1。
+- `--report <path>`：完成运行后先写完整 `PolishResult` JSON，包括原稿、各轮草稿、审校意见、来源块映射和累计用量；严格模式待复核也写报告。路径必须与输入文件、术语表和正文输出分开，实际路径别名也会检查。交互模式 `/glossary` 切换时同样检查；若新术语表与报告路径冲突，保留当前术语表并提示错误。报告包含输入正文，应按原稿管理。执行中异常不会产生完整运行结果报告。
+- `--boundary-review`：先复核相邻区域，失败时基于两侧原文、草稿与意见联合返工，仍执行完整区域二元评审。每个原始边界最多触发一次，最多 `N-1` 次联合返工；某区域可逐步扩大到多块。返工后复核最终所有接缝，本轮不再次返工。
+
+`chunks` 是初始分块的审计快照；最终 `polishedText` 按 `regions[].result.polishedText` 顺序合并。`regions[].sourceChunkIndices` 保留联合区域对应的原始块编号。`failedChunks` 列出最终未通过的区域；若仅剩接缝问题，它可以为空，所以自动化交付必须看 `status`，并检查 `boundaryReviews` 中 `resolved=false` 的记录。成功联合返工覆盖的失败边界保留在历史中，标为 `resolved=true`。
+
+`usage` 和 `review` 保持最后区域的旧接口语义；`totalUsage` 才是整次调用的累计账本，包括失败轮次、返工、普通评审和边界复核。reasoning 是 output 的子集，不再次加入 totalTokens。费用为供应商回报或模型目录估计，非必然的最终账单。`onTextDelta` 始终是草稿增量；仅关闭评审的正常流程可将其拼接视为直出文本，开启评审时请等待最终结果。严格 CLI 不直接传递草稿增量。
+
+API 的 `signal` 覆盖润色与评审，结束后移除监听。`TruncatedOutputError` 带 `stage`、`chunkIndex`、`attempt`，在 `length` 输出后中止，不以部分草稿继续评审。原文、上文、草稿、返工意见采用统一数据封装，标签字符编码后输入；这属于提示词隔离措施，语义质量仍需独立评测。
+
+评测入口见 [语义评测](evaluation.md)，默认 `npm run eval` 只校验数据集。离线测试证明执行行为，不证明真实模型的漏放率和误杀率。

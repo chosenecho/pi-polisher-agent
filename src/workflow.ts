@@ -31,7 +31,12 @@ import {
   POLISHER_SYSTEM_PROMPT,
 } from "./prompts.js";
 import { reviewPolishDraft, type ReviewResult } from "./reviewer.js";
-import { loadSkills, type PolishSkill } from "./skills.js";
+import { resolveInjectedSkills, type PolishSkill } from "./skills.js";
+import { assertCompleteOutput, promptWithSignal, throwIfAborted } from "./execution.js";
+import { contextText, dataBlock, type PreviousContext } from "./prompt-data.js";
+import { sumUsage } from "./usage.js";
+export { TruncatedOutputError } from "./execution.js";
+export type { PreviousContext } from "./prompt-data.js";
 
 export type { FidelityCheckReport } from "./guardrails.js";
 export type { GlossaryEntry } from "./glossary.js";
@@ -147,6 +152,10 @@ export interface PolishTextOptions extends Omit<
   enableGuardrails?: boolean;
   /** 是否启用评审 Agent 质量把关闭环（默认 true） */
   review?: boolean;
+  /** 相邻块一致性复核与有界联合返工（默认 false，要求开启评审）。 */
+  boundaryReview?: boolean;
+  /** 取消整个流程，包括润色、评审与跨块返工。 */
+  signal?: AbortSignal;
   /** 单块最大润色轮次（初稿 + 打回返工总上限，默认 3） */
   maxAttempts?: number;
   /** 可选：评审 Agent 使用的 Models 注册表（默认复用润色 Agent） */
@@ -163,7 +172,29 @@ export interface PolishTextOptions extends Omit<
   onLoopEvent?: (event: PolishLoopEvent) => void;
 }
 
+export type PolishStatus = "passed" | "needs_review" | "unreviewed";
+
+/** 最终交付区域。联合返工可以覆盖多个原始块，chunks 始终保留原始审计记录。 */
+export interface PolishRegion {
+  sourceChunkIndices: number[];
+  result: ChunkPolishResult;
+}
+
+export interface BoundaryReview {
+  chunkIndices: number[];
+  phase: "initial" | "validation";
+  review: ReviewResult;
+  usage?: Usage;
+  /** 是否由成功的联合返工消除，或该次检查本身已通过。 */
+  resolved: boolean;
+}
+
 export interface PolishResult {
+  status: PolishStatus;
+  boundaryReviewEnabled: boolean;
+  boundaryReviews: BoundaryReview[];
+  regions: PolishRegion[];
+  totalUsage: { polish: Usage; review: Usage; total: Usage };
   originalText: string;
   polishedText: string;
   provider: string;
@@ -176,7 +207,7 @@ export interface PolishResult {
   attempts: number;
   /** 本次运行是否启用了评审 Agent */
   reviewEnabled: boolean;
-  /** 是否全部分块均通过评审（未启用评审时为 true） */
+  /** @deprecated 兼容字段；未评审时仍为 true，新调用方使用 status。 */
   passed: boolean;
   /** 最后一个分块的最终评审结论（单块时即最终评审结论） */
   review?: ReviewResult;
@@ -255,6 +286,7 @@ export async function polishText(
   inputText: string,
   options: PolishTextOptions,
 ): Promise<PolishResult> {
+  throwIfAborted(options.signal);
   const trimmed = inputText.trim();
   if (!trimmed) {
     throw new Error("输入文本不能为空。");
@@ -262,6 +294,7 @@ export async function polishText(
 
   const reviewEnabled = options.review ?? true;
   const enableGuardrails = options.enableGuardrails ?? true;
+  if (options.boundaryReview && !reviewEnabled) throw new Error("跨块复核要求开启评审。");
   const maxAttempts = reviewEnabled ? parseMaxAttempts(options.maxAttempts) : 1;
   const chunkSize = parseChunkSize(options.chunkSize ?? DEFAULT_CHUNK_SIZE);
   const resolvedSkills = await resolveInjectedSkills(options);
@@ -269,9 +302,10 @@ export async function polishText(
 
   const textChunks = splitTranscriptIntoChunks(trimmed, { maxChunkChars: chunkSize });
   const chunkResults: ChunkPolishResult[] = [];
-  let previousContext = "";
+  let previousContext: PreviousContext | undefined;
 
   for (let i = 0; i < textChunks.length; i++) {
+    throwIfAborted(options.signal);
     const chunk = textChunks[i];
 
     // 关闭评审时的多块流式输出，在块之间补发段落分隔符
@@ -290,30 +324,42 @@ export async function polishText(
     });
 
     chunkResults.push(chunkResult);
-    previousContext = extractTailContext(chunkResult.polishedText);
+    previousContext = contextForChunk(chunkResult, reviewEnabled);
   }
 
-  const polishedText = chunkResults.map((chunk) => chunk.polishedText).join("\n\n");
-  const allRounds = chunkResults.flatMap((chunk) => chunk.rounds);
-  const failedChunks = chunkResults.filter((chunk) => !chunk.passed);
-  const lastChunk = chunkResults[chunkResults.length - 1];
+  const initialRegions = chunkResults.map((result) => ({ sourceChunkIndices: [result.chunkIndex], result }));
+  const { regions, boundaryReviews, repairResults } = options.boundaryReview
+    ? await reviewChunkBoundaries(initialRegions, trimmed, textChunks, { options, resolvedSkills, glossary, reviewEnabled, enableGuardrails, maxAttempts })
+    : { regions: initialRegions, boundaryReviews: [], repairResults: [] };
+  const allRounds = [...chunkResults, ...repairResults].flatMap((chunk) => chunk.rounds);
+  const failedChunks = regions.filter((region) => !region.result.passed).map((region) => region.result);
+  const unresolvedBoundary = boundaryReviews.some((record) => !record.resolved);
+  const passed = reviewEnabled ? failedChunks.length === 0 && !unresolvedBoundary : true;
+  const polishUsage = sumUsage(allRounds.map((round) => round.usage));
+  const reviewUsage = sumUsage([...allRounds.map((round) => round.reviewUsage), ...boundaryReviews.map((record) => record.usage)]);
+  const lastChunk = regions.at(-1)?.result;
 
   return {
     originalText: trimmed,
-    polishedText,
+    polishedText: regions.map((region) => region.result.polishedText).join("\n\n"),
     provider: options.model.provider,
     modelId: options.model.id,
     appliedSkills: resolvedSkills.map((skill) => skill.name),
     glossaryCount: glossary.length,
     attempts: allRounds.length,
     reviewEnabled,
-    passed: reviewEnabled ? failedChunks.length === 0 : true,
+    boundaryReviewEnabled: options.boundaryReview ?? false,
+    status: !reviewEnabled ? "unreviewed" : passed ? "passed" : "needs_review",
+    passed,
     review: lastChunk?.review,
     chunks: chunkResults,
+    regions,
+    boundaryReviews,
     failedChunks,
     rounds: allRounds,
+    totalUsage: { polish: polishUsage, review: reviewUsage, total: sumUsage([polishUsage, reviewUsage]) },
     usage: lastChunk?.usage,
-    messages: chunkResults.flatMap((chunk) => chunk.messages),
+    messages: [...chunkResults, ...repairResults].flatMap((chunk) => chunk.messages),
   };
 }
 
@@ -321,7 +367,8 @@ interface SingleChunkExecutionParams {
   options: PolishTextOptions;
   resolvedSkills: readonly PolishSkill[];
   glossary: readonly GlossaryEntry[];
-  previousContext?: string;
+  previousContext?: PreviousContext;
+  initialPrompt?: string;
   reviewEnabled: boolean;
   enableGuardrails: boolean;
   maxAttempts: number;
@@ -339,6 +386,7 @@ async function polishSingleChunk(
     reviewEnabled,
     enableGuardrails,
     maxAttempts,
+    initialPrompt,
   } = params;
 
   const chunkMeta = { chunkIndex: chunk.index, chunkCount: chunk.total };
@@ -354,6 +402,13 @@ async function polishSingleChunk(
         }
 
         const attempt = currentAttempt || rounds.length + 1;
+        try {
+          assertCompleteOutput(turn.message, "polish", chunk.index, attempt);
+          throwIfAborted(options.signal);
+        } catch (error) {
+          loopError = error instanceof Error ? error : new Error(String(error));
+          return { action: "end" };
+        }
         const draftText = contentText(turn.message.content).trim();
         if (!draftText) {
           loopError = new Error("模型返回内容为空，未生成润色文本。");
@@ -368,7 +423,7 @@ async function polishSingleChunk(
         });
 
         const fidelityChecks = enableGuardrails
-          ? runFidelityChecks(chunk.text, draftText, { previousContext, glossary })
+          ? runFidelityChecks(chunk.text, draftText, { previousContext: contextText(previousContext), glossary })
           : undefined;
 
         const round: PolishRound = {
@@ -399,7 +454,7 @@ async function polishSingleChunk(
             systemPrompt: options.reviewSystemPrompt,
             thinkingLevel: options.reviewThinkingLevel ?? options.thinkingLevel,
             attempt,
-            signal,
+            signal: options.signal && signal ? AbortSignal.any([options.signal, signal]) : options.signal ?? signal,
             onEvent: options.onReviewEvent,
           });
 
@@ -475,12 +530,14 @@ async function polishSingleChunk(
     },
   });
 
-  await agent.prompt(
-    buildPolishUserPrompt(chunk.text, {
+  await promptWithSignal(
+    agent,
+    initialPrompt ?? buildPolishUserPrompt(chunk.text, {
       previousContext,
       chunkIndex: chunk.index,
       chunkCount: chunk.total,
     }),
+    options.signal,
   );
 
   if (loopError) {
@@ -492,13 +549,7 @@ async function polishSingleChunk(
     throw new Error(agent.state.errorMessage ?? "模型未返回任何响应。");
   }
 
-  if (assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
-    throw new Error(
-      assistantMessage.errorMessage ??
-        agent.state.errorMessage ??
-        `润色任务异常终止 (${assistantMessage.stopReason})`,
-    );
-  }
+  assertCompleteOutput(assistantMessage, "polish", chunk.index, currentAttempt || 1);
 
   const polishedText = contentText(assistantMessage.content).trim();
   if (!polishedText) {
@@ -535,29 +586,99 @@ async function polishSingleChunk(
   };
 }
 
-async function resolveInjectedSkills(options: PolishTextOptions): Promise<PolishSkill[]> {
-  const merged: PolishSkill[] = [];
-  const seen = new Set<string>();
+function contextForChunk(chunk: ChunkPolishResult, reviewEnabled: boolean): PreviousContext {
+  const approved = reviewEnabled && chunk.passed;
+  return {
+    text: extractTailContext(approved ? chunk.polishedText : chunk.originalText),
+    source: approved ? "approved_draft" : "original_transcript",
+    chunkIndex: chunk.chunkIndex,
+  };
+}
 
-  const addSkill = (skill: PolishSkill): void => {
-    const key = skill.name.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    merged.push(skill);
+/** 每个原始边界最多联合返工一次；最后只复核剩余接缝，不递归返工。 */
+async function reviewChunkBoundaries(
+  initialRegions: PolishRegion[],
+  originalText: string,
+  sourceChunks: readonly TextChunk[],
+  params: SingleChunkExecutionParams,
+): Promise<{ regions: PolishRegion[]; boundaryReviews: BoundaryReview[]; repairResults: ChunkPolishResult[] }> {
+  const regions = [...initialRegions];
+  const boundaryReviews: BoundaryReview[] = [];
+  const repairResults: ChunkPolishResult[] = [];
+  const { options } = params;
+  const sourceRange = (left: PolishRegion, right: PolishRegion) => ({
+    sourceStart: sourceChunks[left.sourceChunkIndices[0] - 1].sourceStart,
+    sourceEnd: sourceChunks[right.sourceChunkIndices.at(-1)! - 1].sourceEnd,
+  });
+  const originalForRegions = (left: PolishRegion, right: PolishRegion): string => {
+    const { sourceStart, sourceEnd } = sourceRange(left, right);
+    return originalText.slice(sourceStart, sourceEnd);
+  };
+  const check = async (left: PolishRegion, right: PolishRegion, phase: BoundaryReview["phase"]): Promise<BoundaryReview> => {
+    throwIfAborted(options.signal);
+    const original = originalForRegions(left, right);
+    const draft = `${left.result.polishedText}\n\n${right.result.polishedText}`;
+    const output = await reviewPolishDraft(original, draft, {
+      models: options.reviewModels ?? options.models,
+      model: options.reviewModel ?? options.model,
+      skills: params.resolvedSkills,
+      glossary: params.glossary,
+      fidelityChecks: params.enableGuardrails ? runFidelityChecks(original, draft, { glossary: params.glossary }) : undefined,
+      reviewMode: "boundary",
+      chunkIndex: left.sourceChunkIndices[0],
+      attempt: 1,
+      systemPrompt: options.reviewSystemPrompt,
+      thinkingLevel: options.reviewThinkingLevel ?? options.thinkingLevel,
+      signal: options.signal,
+      onEvent: options.onReviewEvent,
+    });
+    const record: BoundaryReview = {
+      chunkIndices: [...left.sourceChunkIndices, ...right.sourceChunkIndices],
+      phase, review: output.review, usage: output.usage, resolved: output.review.passed,
+    };
+    boundaryReviews.push(record);
+    return record;
   };
 
-  for (const skill of options.skills ?? []) {
-    addSkill(skill);
-  }
-
-  if (options.skillNames && options.skillNames.length > 0) {
-    const loaded = await loadSkills(options.skillNames, { skillsDir: options.skillsDir });
-    for (const skill of loaded) {
-      addSkill(skill);
+  let index = 0;
+  // 合并减少区域数；每次通过则前进，因此联合返工总次数 <= 初始块数 - 1。
+  while (index < regions.length - 1) {
+    const left = regions[index];
+    const right = regions[index + 1];
+    const record = await check(left, right, "initial");
+    if (record.review.passed) { index += 1; continue; }
+    const sourceChunkIndices = [...left.sourceChunkIndices, ...right.sourceChunkIndices];
+    const original = originalForRegions(left, right);
+    const draft = `${left.result.polishedText}\n\n${right.result.polishedText}`;
+    const previous = regions[index - 1];
+    const result = await polishSingleChunk(
+      { index: sourceChunkIndices[0], total: initialRegions.length, text: original, ...sourceRange(left, right) },
+      {
+        ...params,
+        previousContext: previous ? contextForChunk(previous.result, true) : undefined,
+        initialPrompt: [
+          buildPolishUserPrompt(original, { previousContext: previous ? contextForChunk(previous.result, true) : undefined }),
+          "以下为相邻块草稿及评审意见。请联合修订整个区域，保留最终确认的事实，消除跨块重复和遗漏；只输出联合修订后的完整正文。",
+          dataBlock("previous_draft", draft),
+          buildRevisionUserPrompt(record.review, 0, original),
+        ].join("\n\n"),
+      },
+    );
+    repairResults.push(result);
+    // 成功的完整区域评审覆盖之前区域内的待复核边界。
+    if (result.passed) {
+      for (const prior of boundaryReviews) {
+        if (prior.chunkIndices.every((chunkIndex) => sourceChunkIndices.includes(chunkIndex))) prior.resolved = true;
+      }
     }
+    regions.splice(index, 2, { sourceChunkIndices, result });
   }
 
-  return merged;
+  // 联合返工可能改变区域另一侧，复核最终接缝；此轮只记录，不触发再次返工。
+  if (repairResults.length > 0) {
+    for (let i = 0; i < regions.length - 1; i++) await check(regions[i], regions[i + 1], "validation");
+  }
+  return { regions, boundaryReviews, repairResults };
 }
 
 function findLastAssistantMessage(messages: readonly AgentMessage[]): AssistantMessage | undefined {

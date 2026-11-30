@@ -22,6 +22,9 @@ import {
   type ReviewResult,
 } from "./prompts.js";
 import type { PolishSkill } from "./skills.js";
+import { assertCompleteOutput, promptWithSignal } from "./execution.js";
+import type { PreviousContext } from "./prompt-data.js";
+import { sumUsage } from "./usage.js";
 
 export type { ReviewResult } from "./prompts.js";
 
@@ -35,7 +38,8 @@ export interface ReviewPolishOptions {
   /** 与润色 Agent 保持一致的专有名词术语表 */
   glossary?: readonly GlossaryEntry[];
   /** 上一块只读衔接上文（供评审检测是否重复泄漏上文） */
-  previousContext?: string;
+  previousContext?: string | PreviousContext;
+  reviewMode?: "draft" | "boundary";
   /** 程序自动预检生成的风险线索报告 */
   fidelityChecks?: FidelityCheckReport;
   /** 当前分块序号（从 1 开始） */
@@ -232,45 +236,30 @@ export async function reviewPolishDraft(
     });
   }
 
-  const onAbort = () => reviewerAgent.abort();
-  if (options.signal) {
-    if (options.signal.aborted) {
-      throw new Error("评审任务已取消。");
-    }
-    options.signal.addEventListener("abort", onAbort, { once: true });
-  }
-
-  try {
-    await reviewerAgent.prompt(
-      buildReviewUserPrompt(originalText, draftText, options.attempt ?? 1, {
-        previousContext: options.previousContext,
-        fidelityChecks: options.fidelityChecks,
-        chunkIndex: options.chunkIndex,
-        chunkCount: options.chunkCount,
-      }),
-    );
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
-  }
+  await promptWithSignal(
+    reviewerAgent,
+    buildReviewUserPrompt(originalText, draftText, options.attempt ?? 1, {
+      previousContext: options.previousContext,
+      fidelityChecks: options.fidelityChecks,
+      chunkIndex: options.chunkIndex,
+      chunkCount: options.chunkCount,
+      reviewMode: options.reviewMode,
+    }),
+    options.signal,
+  );
 
   const lastAssistant = findLastAssistantMessage(reviewerAgent.state.messages);
   if (!lastAssistant) {
     throw new Error(reviewerAgent.state.errorMessage ?? "评审 Agent 未返回任何响应。");
   }
 
-  if (lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") {
-    throw new Error(
-      lastAssistant.errorMessage ??
-        reviewerAgent.state.errorMessage ??
-        `评审任务异常终止 (${lastAssistant.stopReason})`,
-    );
-  }
+  assertCompleteOutput(lastAssistant, "review", options.chunkIndex, options.attempt ?? 1);
 
   const review = submittedReview ?? parseReviewFromText(contentText(lastAssistant.content));
 
   return {
     review,
-    usage: lastAssistant.usage,
+    usage: sumUsage(reviewerAgent.state.messages.filter((message): message is AssistantMessage => message.role === "assistant").map((message) => message.usage)),
     messages: [...reviewerAgent.state.messages],
   };
 }
