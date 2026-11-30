@@ -2,19 +2,20 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const fixturePath = fileURLToPath(new URL("./cli.fixture.ts", import.meta.url));
 const projectDir = fileURLToPath(new URL("../", import.meta.url));
 
-function invoke(scenario: string, args: string[]) {
+function invoke(scenario: string, args: string[], commands?: string[]) {
   // Keep only OS runtime variables; real model credentials and .env are never read.
   const env: NodeJS.ProcessEnv = {};
   for (const key of ["PATH", "Path", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"]) {
     if (process.env[key]) env[key] = process.env[key];
   }
+  if (commands) env.CLI_SCRIPT = JSON.stringify(commands);
   const child = spawnSync(process.execPath, ["--import", "tsx", fixturePath, scenario,
     "--max-attempts", "1", "--no-guardrails", "--review-model", "offline-reviewer", ...args], {
     cwd: projectDir,
@@ -96,6 +97,39 @@ test("CLI report path cannot overwrite input or output, including normalized ali
       assert.equal(child.stdout, "");
       assert.match(child.stderr, /报告路径/);
       assert.equal(await readFile(file, "utf-8"), "original content");
+    }
+  });
+});
+
+test("CLI interactive glossary changes reject report aliases and preserve the active glossary", async () => {
+  await inTemp(async (dir) => {
+    const glossary = join(dir, "glossary.json");
+    const report = join(dir, "report.json");
+    const originalGlossary = '[{"term":"原有术语"}]';
+    const conflictingGlossary = '[{"term":"冲突术语一"},{"term":"冲突术语二"}]';
+    await writeFile(glossary, originalGlossary, "utf-8");
+    const args = ["--glossary", glossary, "--report", report];
+    for (const alias of [report, relative(projectDir, report)]) {
+      await writeFile(report, conflictingGlossary, "utf-8");
+      const commands = [`/glossary ${alias}`, "/glossary"];
+      const rejected = invoke("interactive", args, [...commands, "exit"]);
+      assert.equal(rejected.status, 0, rejected.stderr);
+      assert.equal(rejected.stdout, "");
+      assert.match(rejected.stderr, /加载术语表失败：报告路径与术语表路径相同/);
+      assert.match(rejected.stderr, /当前术语表：1 条/);
+      assert.doesNotMatch(rejected.stderr, /润色中|评审中/);
+      assert.equal(await readFile(report, "utf-8"), conflictingGlossary);
+
+      const continued = invoke("interactive", args, [...commands, "今天会议确定了方案。", "exit"]);
+      assert.equal(continued.status, 0, continued.stderr);
+      assert.equal(continued.stdout, "今天会议确定了方案。\n\n");
+      const audit = JSON.parse(await readFile(report, "utf-8"));
+      assert.equal(audit.status, "passed");
+      assert.equal(audit.glossaryCount, 1);
+      assert.equal(audit.rounds.length, 1);
+      assert.match(JSON.stringify(audit.messages), /原有术语/);
+      assert.doesNotMatch(JSON.stringify(audit.messages), /冲突术语/);
+      assert.equal(await readFile(glossary, "utf-8"), originalGlossary);
     }
   });
 });

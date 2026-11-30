@@ -18,6 +18,29 @@ export interface LoadSkillsOptions {
   skillsDir?: string;
 }
 
+export interface ResolveInjectedSkillsOptions extends LoadSkillsOptions {
+  skills?: readonly PolishSkill[];
+  skillNames?: readonly string[];
+}
+
+/** 显式 Skill 优先，随后加载命名 Skill；名称大小写不敏感且保留首次出现。 */
+export async function resolveInjectedSkills(options: ResolveInjectedSkillsOptions): Promise<PolishSkill[]> {
+  const merged: PolishSkill[] = [];
+  const seen = new Set<string>();
+  const addSkill = (skill: PolishSkill): void => {
+    const key = skill.name.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(skill);
+  };
+  for (const skill of options.skills ?? []) addSkill(skill);
+  if (options.skillNames && options.skillNames.length > 0) {
+    const loaded = await loadSkills(options.skillNames, { skillsDir: options.skillsDir });
+    for (const skill of loaded) addSkill(skill);
+  }
+  return merged;
+}
+
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SKILLS_DIR = resolve(CURRENT_DIR, "../skills");
 

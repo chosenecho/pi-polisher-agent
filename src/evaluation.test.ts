@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -94,6 +94,77 @@ test("evaluation judge相对人工预设候选稿统计漏放和误杀，不生�
   assert.equal(report.summary[0].labeled, 2);
   assert.equal(report.summary[0].falseRejectRate, 1);
   assert.equal(report.records[1].draftText, bad.candidateDraft);
+});
+
+test("evaluation judge与generate从自定义目录加载同一Skill并优先保留显式Skill", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-eval-skills-"));
+  try {
+    await mkdir(join(dir, "formal"));
+    await mkdir(join(dir, "custom"));
+    await writeFile(join(dir, "formal", "SKILL.md"), "---\nname: formal\n---\n磁盘重复规则");
+    await writeFile(join(dir, "custom", "SKILL.md"), "---\nname: custom\n---\n自定义目录规则");
+    const explicit = { name: "FORMAL", description: "显式风格", content: "显式优先规则" };
+    const systems: string[] = [];
+    const configs: unknown[] = [];
+    for (const mode of ["judge", "generate"] as const) {
+      const f = fixture();
+      f.polish.setResponses([(context) => {
+        const system = context.messages.find((m) => m.role === "system")?.content;
+        assert.equal(typeof system, "string");
+        systems.push(typeof system === "string" ? system : "");
+        return fauxAssistantMessage([fauxText(example.candidateDraft!)]);
+      }]);
+      f.review.setResponses([(context) => {
+        const system = context.messages.find((m) => m.role === "system")?.content;
+        assert.equal(typeof system, "string");
+        systems.push(typeof system === "string" ? system : "");
+        return verdict(true);
+      }]);
+      const report = await evaluateDataset([example], { run: true, mode, variants: ["dual"], maxAttempts: 1 }, {
+        resolveOptions: () => ({ ...f.options, skills: [explicit, { ...explicit, name: "formal", content: "显式重复规则" }], skillNames: [" formal ", "CUSTOM", "custom"], skillsDir: dir }),
+      });
+      assert.equal(report.records[0].error, undefined);
+      configs.push(report.records[0].config.skills);
+    }
+    assert.equal(systems.length, 3);
+    const injected = systems.map((system) => system.match(/<style_skills>[\s\S]*?<\/style_skills>/)?.[0]);
+    assert.ok(injected[0]);
+    assert.ok(injected.every((block) => block === injected[0]));
+    assert.match(injected[0], /显式优先规则/);
+    assert.match(injected[0], /自定义目录规则/);
+    assert.doesNotMatch(injected[0], /磁盘重复规则|显式重复规则/);
+    assert.equal((injected[0].match(/<skill /g) ?? []).length, 2);
+    assert.deepEqual(configs[0], configs[1]);
+    assert.deepEqual((configs[0] as { name: string }[]).map((skill) => skill.name), ["FORMAL", "custom"]);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("evaluation 两种mode的Skill解析失败均在模型请求前抛出", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-eval-invalid-skill-"));
+  try {
+    for (const mode of ["judge", "generate"] as const) {
+      const f = fixture();
+      await assert.rejects(evaluateDataset([example], { run: true, mode, variants: ["dual"] }, {
+        resolveOptions: () => ({ ...f.options, skillNames: ["missing"], skillsDir: dir }),
+      }), /未找到风格 Skill/);
+      assert.equal(f.polish.state.callCount, 0);
+      assert.equal(f.review.state.callCount, 0);
+    }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("evaluation judge已取消信号不发起模型请求", async () => {
+  const f = fixture();
+  f.review.setResponses([verdict(true)]);
+  const controller = new AbortController();
+  controller.abort();
+  const report = await evaluateDataset([example], { run: true, mode: "judge", variants: ["dual"] }, {
+    resolveOptions: () => ({ ...f.options, signal: controller.signal }),
+  });
+  assert.equal(f.polish.state.callCount, 0);
+  assert.equal(f.review.state.callCount, 0);
+  assert.equal(report.records[0].error?.name, "AbortError");
+  assert.equal(report.records[0].requestCounts.total, 0);
 });
 
 test("evaluation boundary配置实际分块并保存边界评审", async () => {

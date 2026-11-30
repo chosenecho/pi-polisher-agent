@@ -4,6 +4,7 @@ import { runFidelityChecks } from "./guardrails.js";
 import { polishText, type PolishTextOptions } from "./workflow.js";
 import { reviewPolishDraft } from "./reviewer.js";
 import { sumUsage } from "./usage.js";
+import { resolveInjectedSkills } from "./skills.js";
 
 export const EVALUATION_VARIANTS = ["single", "dual", "guarded", "boundary"] as const;
 export type EvaluationVariant = typeof EVALUATION_VARIANTS[number];
@@ -170,13 +171,14 @@ export async function evaluateDataset(input: unknown, options: EvaluationOptions
   if (!options.run) return { schemaVersion: 1, execution: "validate-only" as const, mode, cases: input.length, categories: counts, variants, records: [] as EvaluationRecord[], summary: [] as ReturnType<typeof summarizeEvaluation> };
   if (!dependencies) throw new Error("执行评测需要提供延迟模型配置解析器。");
   const base = await dependencies.resolveOptions();
+  const skills = await resolveInjectedSkills(base);
   const now = dependencies.now ?? Date.now;
   const records: EvaluationRecord[] = [];
   for (const item of input) for (const variant of variants) {
     const config = { review: variant !== "single", enableGuardrails: variant === "guarded" || variant === "boundary", boundaryReview: variant === "boundary",
       maxAttempts: options.maxAttempts ?? 3, chunkSize: item.chunkSize ?? options.chunkSize ?? 2000,
       glossary: item.glossary ?? base.glossary ?? [], thinkingLevel: base.thinkingLevel ?? "off", reviewThinkingLevel: base.reviewThinkingLevel ?? base.thinkingLevel ?? "off",
-      skills: base.skills ?? [], skillNames: base.skillNames ?? [], skillsDir: base.skillsDir,
+      skills, skillNames: base.skillNames ?? [], skillsDir: base.skillsDir,
       systemPrompt: base.systemPrompt, reviewSystemPrompt: base.reviewSystemPrompt };
     const row: EvaluationRecord = { caseId: item.id, category: item.category, variant, mode,
       originalText: item.originalText, mustPreserve: item.mustPreserve, allowedEdits: item.allowedEdits,
@@ -188,6 +190,7 @@ export async function evaluateDataset(input: unknown, options: EvaluationOptions
     try {
       if (mode === "generate") {
         const result = await (dependencies.polish ?? polishText)(item.originalText, { ...base, ...config,
+          skillNames: [], // 已在评测开始时解析；各样例复用同一组实际 Skill。
           onEvent: (event) => {
             if (event.type === "turn_start") row.requestCounts.polish++;
             base.onEvent?.(event);
@@ -203,8 +206,8 @@ export async function evaluateDataset(input: unknown, options: EvaluationOptions
       } else {
         const result = await (dependencies.judge ?? reviewPolishDraft)(item.originalText, item.candidateDraft!, {
           models: base.reviewModels ?? base.models, model: base.reviewModel ?? base.model,
-          glossary: config.glossary, skills: base.skills, thinkingLevel: config.reviewThinkingLevel,
-          systemPrompt: base.reviewSystemPrompt,
+          glossary: config.glossary, skills, thinkingLevel: config.reviewThinkingLevel,
+          systemPrompt: base.reviewSystemPrompt, signal: base.signal,
           onEvent: (event) => {
             if (event.type === "turn_start") row.requestCounts.review++;
             base.onReviewEvent?.(event);

@@ -454,6 +454,7 @@ async function runInteractive(
           continue;
         }
         try {
+          if (delivery) await validateReportPath({ ...delivery, glossaryPath: arg });
           activeGlossary = await loadGlossaryFile(arg);
           stderr.write(`已加载术语表（${activeGlossary.length} 条）：${arg}\n\n`);
         } catch (error) {

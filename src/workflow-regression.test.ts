@@ -102,6 +102,53 @@ test("相邻块纠错触发有界联合返工，保留原块审计与映射", as
   assert.match(repairPrompt, /周三/); assert.match(repairPrompt, /周四/); assert.match(repairPrompt, /previous_draft/);
 });
 
+test("硬切数字后的联合返工保留连续原稿并检出编号拆改", async () => {
+  const { p, r, options } = setup();
+  const reviewPrompts: string[] = [];
+  p.setResponses(["编号123", "456。", "编号123和456。"].map((text) => fauxAssistantMessage(text)));
+  r.setResponses([decision(true), decision(true), (context) => {
+    reviewPrompts.push(contentText(context.messages.find((message) => message.role === "user")!.content));
+    return decision(false);
+  }, (context) => {
+    reviewPrompts.push(contentText(context.messages.find((message) => message.role === "user")!.content));
+    return decision(false);
+  }]);
+  const result = await polishText("编号123456。", { ...options, chunkSize: 5, boundaryReview: true });
+  assert.equal(result.regions[0].result.originalText, "编号123456。");
+  assert.deepEqual(result.regions[0].result.rounds[0].fidelityChecks?.missingNumbers, ["123456"]);
+  assert.deepEqual(result.regions[0].result.rounds[0].fidelityChecks?.addedNumbers, ["123", "456"]);
+  for (const prompt of reviewPrompts) assert.match(prompt, /<original_text>\n编号123456。\n<\/original_text>/);
+  assert.equal(result.status, "needs_review");
+});
+
+test("连续联合返工保留原始换行、空格和跨块词的完整证据", async () => {
+  for (const [input, chunkSize] of [
+    ["  甲。 \r\n \r\n 乙。\r\n丙。  ", 3],
+    ["alpha beta gamma", 6],
+    ["编号123456789。", 5],
+    ["甲。乙。丙。", 4],
+  ] as const) {
+    const { p, r, options } = setup();
+    // These cases have two or three initial chunks; every seam requires a repair.
+    p.setResponses(Array.from({ length: 5 }, () => fauxAssistantMessage(input.trim())));
+    let initialReviews = 0;
+    let chunkCount = 0;
+    let repairReview = false;
+    r.setResponses(Array.from({ length: 7 }, () => () => {
+      if (initialReviews++ < chunkCount) return decision(true);
+      repairReview = !repairReview;
+      return decision(!repairReview);
+    }));
+    const result = await polishText(input, {
+      ...options, chunkSize, boundaryReview: true,
+      onLoopEvent: (event) => { if (event.chunkCount) chunkCount = event.chunkCount; },
+    });
+    assert.equal(result.regions.length, 1);
+    assert.equal(result.regions[0].result.originalText, input.trim());
+    assert.deepEqual(result.regions[0].sourceChunkIndices, result.chunks.map((chunk) => chunk.chunkIndex));
+  }
+});
+
 test("联合返工未通过保持 needs_review 且不递归重试", async () => {
   const { p, r, options } = setup();
   p.setResponses([fauxAssistantMessage("甲会议周三。"), fauxAssistantMessage("乙纠正周四。"), fauxAssistantMessage("仍然周三。")]);

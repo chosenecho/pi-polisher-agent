@@ -64,7 +64,7 @@ npm run eval -- --run --limit 2 --variants dual,guarded --max-attempts 1 --provi
 
 `--mode judge` 每例都要求 `candidateDraft` 与 `expectedPassed`。直接调用 `reviewPolishDraft`，不调用润色模型，不返工，不让 LLM 为自己生成的稿件制造真值。
 
-默认只比较 `dual` 和 `guarded`。二者唯一评测选项差别是是否把确定性预检线索提供给评审器。`single` 没有评审结论；`boundary` 的跨块联合返工需要完整工作流，故 judge 对这两种配置报配置错误。
+默认只比较 `dual` 和 `guarded`。二者唯一评测选项差别是是否把确定性预检线索提供给评审器。程序接口中的 `skills`、`skillNames`、`skillsDir` 在 judge 与 generate 模式使用同一解析逻辑：显式 Skill 优先，名称按大小写不敏感去重，并将实际加载列表写入报告 `config.skills`；加载失败在发起模型请求前抛出。judge 同样向评审传递 `signal`，预先取消时不发起请求。`single` 没有评审结论；`boundary` 的跨块联合返工需要完整工作流，故 judge 对这两种配置报配置错误。
 
 预设标签只用于在模型调用结束后统计，不提供给评审模型。二元 passed 是评审输出，不引入分数。
 

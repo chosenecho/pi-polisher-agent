@@ -31,7 +31,7 @@ import {
   POLISHER_SYSTEM_PROMPT,
 } from "./prompts.js";
 import { reviewPolishDraft, type ReviewResult } from "./reviewer.js";
-import { loadSkills, type PolishSkill } from "./skills.js";
+import { resolveInjectedSkills, type PolishSkill } from "./skills.js";
 import { assertCompleteOutput, promptWithSignal, throwIfAborted } from "./execution.js";
 import { contextText, dataBlock, type PreviousContext } from "./prompt-data.js";
 import { sumUsage } from "./usage.js";
@@ -329,7 +329,7 @@ export async function polishText(
 
   const initialRegions = chunkResults.map((result) => ({ sourceChunkIndices: [result.chunkIndex], result }));
   const { regions, boundaryReviews, repairResults } = options.boundaryReview
-    ? await reviewChunkBoundaries(initialRegions, { options, resolvedSkills, glossary, reviewEnabled, enableGuardrails, maxAttempts })
+    ? await reviewChunkBoundaries(initialRegions, trimmed, textChunks, { options, resolvedSkills, glossary, reviewEnabled, enableGuardrails, maxAttempts })
     : { regions: initialRegions, boundaryReviews: [], repairResults: [] };
   const allRounds = [...chunkResults, ...repairResults].flatMap((chunk) => chunk.rounds);
   const failedChunks = regions.filter((region) => !region.result.passed).map((region) => region.result);
@@ -586,31 +586,6 @@ async function polishSingleChunk(
   };
 }
 
-async function resolveInjectedSkills(options: PolishTextOptions): Promise<PolishSkill[]> {
-  const merged: PolishSkill[] = [];
-  const seen = new Set<string>();
-
-  const addSkill = (skill: PolishSkill): void => {
-    const key = skill.name.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    merged.push(skill);
-  };
-
-  for (const skill of options.skills ?? []) {
-    addSkill(skill);
-  }
-
-  if (options.skillNames && options.skillNames.length > 0) {
-    const loaded = await loadSkills(options.skillNames, { skillsDir: options.skillsDir });
-    for (const skill of loaded) {
-      addSkill(skill);
-    }
-  }
-
-  return merged;
-}
-
 function contextForChunk(chunk: ChunkPolishResult, reviewEnabled: boolean): PreviousContext {
   const approved = reviewEnabled && chunk.passed;
   return {
@@ -623,15 +598,25 @@ function contextForChunk(chunk: ChunkPolishResult, reviewEnabled: boolean): Prev
 /** 每个原始边界最多联合返工一次；最后只复核剩余接缝，不递归返工。 */
 async function reviewChunkBoundaries(
   initialRegions: PolishRegion[],
+  originalText: string,
+  sourceChunks: readonly TextChunk[],
   params: SingleChunkExecutionParams,
 ): Promise<{ regions: PolishRegion[]; boundaryReviews: BoundaryReview[]; repairResults: ChunkPolishResult[] }> {
   const regions = [...initialRegions];
   const boundaryReviews: BoundaryReview[] = [];
   const repairResults: ChunkPolishResult[] = [];
   const { options } = params;
+  const sourceRange = (left: PolishRegion, right: PolishRegion) => ({
+    sourceStart: sourceChunks[left.sourceChunkIndices[0] - 1].sourceStart,
+    sourceEnd: sourceChunks[right.sourceChunkIndices.at(-1)! - 1].sourceEnd,
+  });
+  const originalForRegions = (left: PolishRegion, right: PolishRegion): string => {
+    const { sourceStart, sourceEnd } = sourceRange(left, right);
+    return originalText.slice(sourceStart, sourceEnd);
+  };
   const check = async (left: PolishRegion, right: PolishRegion, phase: BoundaryReview["phase"]): Promise<BoundaryReview> => {
     throwIfAborted(options.signal);
-    const original = `${left.result.originalText}\n\n${right.result.originalText}`;
+    const original = originalForRegions(left, right);
     const draft = `${left.result.polishedText}\n\n${right.result.polishedText}`;
     const output = await reviewPolishDraft(original, draft, {
       models: options.reviewModels ?? options.models,
@@ -663,11 +648,11 @@ async function reviewChunkBoundaries(
     const record = await check(left, right, "initial");
     if (record.review.passed) { index += 1; continue; }
     const sourceChunkIndices = [...left.sourceChunkIndices, ...right.sourceChunkIndices];
-    const original = `${left.result.originalText}\n\n${right.result.originalText}`;
+    const original = originalForRegions(left, right);
     const draft = `${left.result.polishedText}\n\n${right.result.polishedText}`;
     const previous = regions[index - 1];
     const result = await polishSingleChunk(
-      { index: sourceChunkIndices[0], total: initialRegions.length, text: original },
+      { index: sourceChunkIndices[0], total: initialRegions.length, text: original, ...sourceRange(left, right) },
       {
         ...params,
         previousContext: previous ? contextForChunk(previous.result, true) : undefined,

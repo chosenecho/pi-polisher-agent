@@ -306,7 +306,7 @@ node dist/index.js --file raw_asr.txt --strict --boundary-review --report report
 ```
 
 - `--strict`：`status=needs_review` 返回退出码 2，正文 stdout 为空，已有 `--output` 文件保持不变。关闭评审后的 `unreviewed` 按调用方选择交付，退出 0；工作流异常（含取消、空响应和输出截断）退出 1。
-- `--report <path>`：完成运行后先写完整 `PolishResult` JSON，包括原稿、各轮草稿、审校意见、来源块映射和累计用量；严格模式待复核也写报告。路径必须与输入文件、术语表和正文输出分开，实际路径别名也会检查。报告包含输入正文，应按原稿管理。执行中异常不会产生完整运行结果报告。
+- `--report <path>`：完成运行后先写完整 `PolishResult` JSON，包括原稿、各轮草稿、审校意见、来源块映射和累计用量；严格模式待复核也写报告。路径必须与输入文件、术语表和正文输出分开，实际路径别名也会检查。交互模式 `/glossary` 切换时同样检查；若新术语表与报告路径冲突，保留当前术语表并提示错误。报告包含输入正文，应按原稿管理。执行中异常不会产生完整运行结果报告。
 - `--boundary-review`：先复核相邻区域，失败时基于两侧原文、草稿与意见联合返工，仍执行完整区域二元评审。每个原始边界最多触发一次，最多 `N-1` 次联合返工；某区域可逐步扩大到多块。返工后复核最终所有接缝，本轮不再次返工。
 
 `chunks` 是初始分块的审计快照；最终 `polishedText` 按 `regions[].result.polishedText` 顺序合并。`regions[].sourceChunkIndices` 保留联合区域对应的原始块编号。`failedChunks` 列出最终未通过的区域；若仅剩接缝问题，它可以为空，所以自动化交付必须看 `status`，并检查 `boundaryReviews` 中 `resolved=false` 的记录。成功联合返工覆盖的失败边界保留在历史中，标为 `resolved=true`。
