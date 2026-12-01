@@ -1,6 +1,5 @@
-import { basename, dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { realpath } from "node:fs/promises";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readFile, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline/promises";
@@ -33,7 +32,6 @@ interface CliArgs {
   review: boolean;
   strict: boolean;
   report?: string;
-  boundaryReview: boolean;
   guardrails: boolean;
   maxAttempts: number;
   chunkSize: number;
@@ -68,7 +66,6 @@ function parseArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
     review: true,
     strict: false,
-    boundaryReview: false,
     guardrails: true,
     maxAttempts: DEFAULT_MAX_ATTEMPTS,
     chunkSize: DEFAULT_CHUNK_SIZE,
@@ -94,9 +91,6 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case "--report":
         result.report = requireOptionValue(argv, ++i, arg);
-        break;
-      case "--boundary-review":
-        result.boundaryReview = true;
         break;
       case "--no-review":
         result.review = false;
@@ -191,7 +185,6 @@ function printHelp(): void {
       --list-skills             列出当前所有可用的附加风格 Skill
       --strict                  needs_review 时退出 2，不输出正文或覆盖结果文件
       --report <path>           保存 JSON 审计报告（严格模式失败时也保留）
-      --boundary-review         额外评审相邻分块衔接处
       --no-review               关闭评审 Agent 闭环，退化为单轮流式直出
       --no-guardrails           关闭评审前的确定性保真预检（默认开启）
       --max-attempts <n>        单块最大润色轮次（默认 ${DEFAULT_MAX_ATTEMPTS}）
@@ -321,13 +314,6 @@ function printFailedChunksReport(
     for (const issue of chunk.review?.issues ?? []) {
       stderr.write(`      - ${issue}\n`);
     }
-  }
-}
-
-function printBoundaryReviews(reviews: PolishResult["boundaryReviews"]): void {
-  for (const boundary of reviews.filter((item) => !item.resolved)) {
-    stderr.write(`[衔接复核] 来源分块 ${boundary.chunkIndices.join(", ")}：${boundary.review.summary}\n`);
-    for (const issue of boundary.review.issues) stderr.write(`  - ${issue}\n`);
   }
 }
 
@@ -516,7 +502,7 @@ async function runInteractive(
         continue;
       }
 
-      if (reviewEnabled || delivery?.strict || delivery?.report || delivery?.boundaryReview || delivery?.output) {
+      if (reviewEnabled || delivery?.strict || delivery?.report || delivery?.output) {
         const result = await polish(trimmed, {
           models: resolved.models,
           model: resolved.model,
@@ -526,7 +512,6 @@ async function runInteractive(
           enableGuardrails: guardrailsEnabled,
           thinkingLevel: resolved.thinkingLevel,
           review: reviewEnabled,
-          boundaryReview: delivery?.boundaryReview,
           maxAttempts,
           reviewModels: reviewerConfig.models,
           reviewModel: reviewerConfig.model,
@@ -536,7 +521,6 @@ async function runInteractive(
         if (!result.passed) {
           printFailedChunksReport(result.failedChunks, result.chunks.length, maxAttempts);
         }
-        printBoundaryReviews(result.boundaryReviews);
         if (delivery?.report) {
           await writeFile(delivery.report, `${JSON.stringify(result, null, 2)}\n`, "utf-8");
         }
@@ -571,25 +555,16 @@ export interface CliDependencies {
   polishText?: typeof polishText;
 }
 
-async function canonicalPath(file: string): Promise<string> {
-  const absolute = resolve(file);
-  let canonical: string;
-  try {
-    canonical = await realpath(absolute);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const parent = dirname(absolute);
-    if (parent === absolute) throw error;
-    canonical = resolve(await canonicalPath(parent), basename(absolute));
-  }
-  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+function normPath(file: string): string {
+  const abs = resolve(file);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
 }
 
-async function validateReportPath(args: CliArgs): Promise<void> {
+function validateReportPath(args: CliArgs): void {
   if (!args.report) return;
-  const report = await canonicalPath(args.report);
+  const report = normPath(args.report);
   for (const [label, file] of [["输入", args.file], ["术语表", args.glossaryPath], ["输出", args.output]] as const) {
-    if (file && report === await canonicalPath(file)) {
+    if (file && report === normPath(file)) {
       throw new Error(`报告路径与${label}路径相同，请为 --report 指定独立文件。`);
     }
   }
@@ -669,7 +644,6 @@ async function executeCli(argv: string[], deps: CliDependencies): Promise<number
     enableGuardrails: args.guardrails,
     thinkingLevel: resolved.thinkingLevel,
     review: args.review,
-    boundaryReview: args.boundaryReview,
     maxAttempts: args.maxAttempts,
     reviewModels: reviewerConfig.models,
     reviewModel: reviewerConfig.model,
@@ -686,7 +660,6 @@ async function executeCli(argv: string[], deps: CliDependencies): Promise<number
   if (args.review && !result.passed) {
     printFailedChunksReport(result.failedChunks, result.chunks.length, args.maxAttempts);
   }
-  printBoundaryReviews(result.boundaryReviews);
   // Keep the audit report even when strict mode withholds the draft.
   if (args.report) {
     await writeFile(args.report, `${JSON.stringify(result, null, 2)}\n`, "utf-8");
