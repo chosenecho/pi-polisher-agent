@@ -23,10 +23,3 @@
 ```bash
 npm run typecheck && npm test && npm run build
 ```
-
-## 按需查阅的参考文档
-
-- 修改分块、滑动上文、确定性预检或双 AgentLoop 钩子（`finishTurn` / `prepareNextTurnWithContext`）时，阅读 [docs/architecture.md](docs/architecture.md)。
-- 新增、调整风格 Skill 或排查 `SKILL.md` 解析与注入规则时，阅读 [docs/skills-guide.md](docs/skills-guide.md)。
-- 调整 CLI 参数、环境变量、术语表格式或导出 TypeScript API 时，阅读 [docs/api-and-cli.md](docs/api-and-cli.md)。
-- 排查运行期模型端点、分块参数、预检误报或 Windows 编码/管道问题时，阅读 [docs/troubleshooting.md](docs/troubleshooting.md)。
