@@ -14,12 +14,18 @@ import { discoverSkills, loadSkills, type PolishSkill } from "./skills.js";
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_MAX_ATTEMPTS,
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_MIN_REQUEST_INTERVAL_MS,
   parseChunkSize,
   parseMaxAttempts,
+  parseMaxConcurrency,
+  parseMinRequestIntervalMs,
   polishText,
+  resolveRequestLimiter,
   type ChunkPolishResult,
   type PolishLoopEvent,
   type PolishResult,
+  type RequestLimiter,
 } from "./workflow.js";
 
 interface CliArgs {
@@ -35,6 +41,8 @@ interface CliArgs {
   guardrails: boolean;
   maxAttempts: number;
   chunkSize: number;
+  maxConcurrency?: number;
+  minRequestIntervalMs?: number;
   glossaryPath?: string;
   reviewProvider?: string;
   reviewModel?: string;
@@ -103,6 +111,12 @@ function parseArgs(argv: string[]): CliArgs {
         break;
       case "--chunk-size":
         result.chunkSize = parseChunkSize(requireOptionValue(argv, ++i, arg));
+        break;
+      case "--max-concurrency":
+        result.maxConcurrency = parseMaxConcurrency(requireOptionValue(argv, ++i, arg));
+        break;
+      case "--min-request-interval":
+        result.minRequestIntervalMs = parseMinRequestIntervalMs(requireOptionValue(argv, ++i, arg));
         break;
       case "-g":
       case "--glossary":
@@ -188,6 +202,8 @@ function printHelp(): void {
       --no-review               关闭评审 Agent 闭环，退化为单轮流式直出
       --no-guardrails           关闭评审前的确定性保真预检（默认开启）
       --max-attempts <n>        单块最大润色轮次（默认 ${DEFAULT_MAX_ATTEMPTS}）
+      --max-concurrency <n>     最大并发模型请求数（默认 ${DEFAULT_MAX_CONCURRENCY}，也可用 PI_MAX_CONCURRENCY）
+      --min-request-interval <ms> 两次模型请求最小间隔毫秒（默认 ${DEFAULT_MIN_REQUEST_INTERVAL_MS}，也可用 PI_MIN_REQUEST_INTERVAL_MS）
       --review-provider <id>    可选：单独指定评审 Agent 的 Pi Provider
       --review-model <id>       可选：单独指定评审 Agent 的模型 ID
       --review-thinking <lvl>   可选：单独指定评审 Agent 的思考强度
@@ -378,6 +394,7 @@ async function runInteractive(
   skillsDir?: string,
   delivery?: CliArgs,
   polish = polishText,
+  limiter?: RequestLimiter,
 ): Promise<number> {
   const rl = createInterface({ input, output: stderr });
   let activeSkills = [...initialSkills];
@@ -511,6 +528,7 @@ async function runInteractive(
           chunkSize,
           enableGuardrails: guardrailsEnabled,
           thinkingLevel: resolved.thinkingLevel,
+          limiter,
           review: reviewEnabled,
           maxAttempts,
           reviewModels: reviewerConfig.models,
@@ -538,6 +556,7 @@ async function runInteractive(
           glossary: activeGlossary,
           chunkSize,
           thinkingLevel: resolved.thinkingLevel,
+          limiter,
           review: false,
           onTextDelta: (delta) => output.write(delta),
         });
@@ -605,6 +624,10 @@ async function executeCli(argv: string[], deps: CliDependencies): Promise<number
   });
 
   const reviewerConfig = await resolveReviewerConfig(args, resolved, resolveConfig);
+  const limiter = resolveRequestLimiter({
+    maxConcurrency: args.maxConcurrency,
+    minRequestIntervalMs: args.minRequestIntervalMs,
+  });
 
   // 判断输入来源：文件 > 命令行参数 > 管道 stdin > 交互模式
   let rawText: string | undefined;
@@ -627,11 +650,12 @@ async function executeCli(argv: string[], deps: CliDependencies): Promise<number
       args.skillsDir,
       args,
       polish,
+      limiter,
     );
   }
 
   stderr.write(
-    `[Pi ASR 润色 Agent] 模型：${resolved.model.provider}/${resolved.model.id}（思考强度：${resolved.thinkingLevel}，风格：${formatSkillBanner(activeSkills)}，术语表：${formatGlossaryBanner(activeGlossary)}，分块：${formatChunkBanner(args.chunkSize)}，评审闭环：${formatReviewBanner(args.review, args.guardrails, args.maxAttempts, reviewerConfig, resolved)}）...\n`,
+    `[Pi ASR 润色 Agent] 模型：${resolved.model.provider}/${resolved.model.id}（思考强度：${resolved.thinkingLevel}，风格：${formatSkillBanner(activeSkills)}，术语表：${formatGlossaryBanner(activeGlossary)}，分块：${formatChunkBanner(args.chunkSize)}，限流：并发 ${limiter.maxConcurrency}/间隔 ${limiter.minRequestIntervalMs}ms，评审闭环：${formatReviewBanner(args.review, args.guardrails, args.maxAttempts, reviewerConfig, resolved)}）...\n`,
   );
 
   let streamed = false;
@@ -643,6 +667,7 @@ async function executeCli(argv: string[], deps: CliDependencies): Promise<number
     chunkSize: args.chunkSize,
     enableGuardrails: args.guardrails,
     thinkingLevel: resolved.thinkingLevel,
+    limiter,
     review: args.review,
     maxAttempts: args.maxAttempts,
     reviewModels: reviewerConfig.models,

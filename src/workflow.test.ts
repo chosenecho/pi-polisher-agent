@@ -1,5 +1,6 @@
 import "./cli.test.js";
 import "./evaluation.test.js";
+import "./limiter.test.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {

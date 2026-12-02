@@ -1,6 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { GlossaryEntry } from "./glossary.js";
 import { runFidelityChecks } from "./guardrails.js";
+import { resolveRequestLimiter, type RequestLimiter } from "./limiter.js";
 import { polishText, type PolishTextOptions } from "./workflow.js";
 import { reviewPolishDraft } from "./reviewer.js";
 import { resolveInjectedSkills } from "./skills.js";
@@ -35,6 +36,9 @@ export interface EvaluationOptions {
   variants?: EvaluationVariant[];
   maxAttempts?: number;
   chunkSize?: number;
+  limiter?: RequestLimiter;
+  maxConcurrency?: number;
+  minRequestIntervalMs?: number;
   annotations?: HumanAnnotation[];
 }
 
@@ -231,6 +235,11 @@ export async function evaluateDataset(
   if (!dependencies) throw new Error("执行评测需要提供延迟模型配置解析器。");
   const base = await dependencies.resolveOptions();
   const skills = await resolveInjectedSkills(base);
+  const limiter = resolveRequestLimiter({
+    limiter: options.limiter ?? base.limiter,
+    maxConcurrency: options.maxConcurrency ?? base.maxConcurrency,
+    minRequestIntervalMs: options.minRequestIntervalMs ?? base.minRequestIntervalMs,
+  });
   const now = dependencies.now ?? Date.now;
   const records: EvaluationRecord[] = [];
   for (const item of input) {
@@ -267,6 +276,7 @@ export async function evaluateDataset(
           const result = await (dependencies.polish ?? polishText)(item.originalText, {
             ...base,
             ...config,
+            limiter,
             skillNames: [],
             onEvent: (event) => {
               if (event.type === "turn_start") row.requestCounts.polish++;
@@ -288,6 +298,7 @@ export async function evaluateDataset(
             skills,
             thinkingLevel: config.reviewThinkingLevel,
             systemPrompt: base.reviewSystemPrompt,
+            limiter,
             signal: base.signal,
             onEvent: (event) => {
               if (event.type === "turn_start") row.requestCounts.review++;

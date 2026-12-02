@@ -10,6 +10,12 @@ import {
   type EvaluationRecord,
   type EvaluationVariant,
 } from "./evaluation.js";
+import {
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_MIN_REQUEST_INTERVAL_MS,
+  parseMaxConcurrency,
+  parseMinRequestIntervalMs,
+} from "./limiter.js";
 
 export function parseEvaluationArgs(argv: string[]) {
   const args = {
@@ -24,6 +30,8 @@ export function parseEvaluationArgs(argv: string[]) {
     limit: undefined as number | undefined,
     chunkSize: undefined as number | undefined,
     maxAttempts: undefined as number | undefined,
+    maxConcurrency: undefined as number | undefined,
+    minRequestIntervalMs: undefined as number | undefined,
     provider: undefined as string | undefined,
     model: undefined as string | undefined,
     reviewProvider: undefined as string | undefined,
@@ -70,6 +78,12 @@ export function parseEvaluationArgs(argv: string[]) {
         if (flag === "--max-attempts") args.maxAttempts = num;
         break;
       }
+      case "--max-concurrency":
+        args.maxConcurrency = parseMaxConcurrency(value);
+        break;
+      case "--min-request-interval":
+        args.minRequestIntervalMs = parseMinRequestIntervalMs(value);
+        break;
       default: throw new Error(`未知评测选项 ${flag}。`);
     }
   }
@@ -92,6 +106,8 @@ const HELP = `语义保真评测（默认仅离线校验，不解析模型凭证
   --limit <n>                           仅选前 n 例
   --chunk-size <n>                      默认 2000
   --max-attempts <n>                    默认 3
+  --max-concurrency <n>                 最大并发模型请求数（默认 ${DEFAULT_MAX_CONCURRENCY}）
+  --min-request-interval <ms>           两次模型请求最小间隔毫秒（默认 ${DEFAULT_MIN_REQUEST_INTERVAL_MS}）
   --provider/--model <id>               润色模型
   --review-provider/--review-model <id> 评审模型
   --output <path>                       保存 JSON 报告
@@ -140,6 +156,8 @@ export async function runEvaluationCli(argv: string[], dependencies?: Evaluation
         variants: args.variants,
         maxAttempts: args.maxAttempts,
         chunkSize: args.chunkSize,
+        maxConcurrency: args.maxConcurrency,
+        minRequestIntervalMs: args.minRequestIntervalMs,
         annotations,
       },
       dependencies ?? {

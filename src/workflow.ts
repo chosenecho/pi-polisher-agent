@@ -25,6 +25,11 @@ import {
 import type { GlossaryEntry } from "./glossary.js";
 import { runFidelityChecks, type FidelityCheckReport } from "./guardrails.js";
 import {
+  createRateLimitedStreamFn,
+  resolveRequestLimiter,
+  type RequestLimiter,
+} from "./limiter.js";
+import {
   buildPolishUserPrompt,
   buildRevisionUserPrompt,
   composePolisherSystemPrompt,
@@ -37,6 +42,18 @@ export type { FidelityCheckReport } from "./guardrails.js";
 export type { GlossaryEntry } from "./glossary.js";
 export type { ReviewResult } from "./prompts.js";
 export { DEFAULT_CHUNK_SIZE, parseChunkSize } from "./chunker.js";
+export {
+  DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_MIN_REQUEST_INTERVAL_MS,
+  getDefaultRequestLimiter,
+  parseMaxConcurrency,
+  parseMinRequestIntervalMs,
+  RequestLimiter,
+  resetDefaultRequestLimiter,
+  resolveRequestLimiter,
+  type RequestLimiterOptions,
+  type RequestLimiterStats,
+} from "./limiter.js";
 
 export const DEFAULT_MAX_ATTEMPTS = 3;
 
@@ -54,6 +71,9 @@ export interface PolisherAgentOptions {
   glossary?: readonly GlossaryEntry[];
   systemPrompt?: string;
   thinkingLevel?: ThinkingLevel;
+  limiter?: RequestLimiter;
+  maxConcurrency?: number;
+  minRequestIntervalMs?: number;
   finishTurn?: FinishTurn;
   prepareNextTurnWithContext?: (
     context: PrepareNextTurnContext,
@@ -153,6 +173,12 @@ function assertCompleteOutput(message: AssistantMessage, chunkIndex?: number, at
 }
 
 export function createPolisherAgent(options: PolisherAgentOptions): Agent {
+  const limiter = resolveRequestLimiter({
+    limiter: options.limiter,
+    maxConcurrency: options.maxConcurrency,
+    minRequestIntervalMs: options.minRequestIntervalMs,
+  });
+
   const agent = new Agent({
     initialState: {
       systemPrompt: composePolisherSystemPrompt(
@@ -164,7 +190,7 @@ export function createPolisherAgent(options: PolisherAgentOptions): Agent {
       thinkingLevel: options.thinkingLevel ?? "off",
       tools: [],
     },
-    streamFn: options.models.streamSimple.bind(options.models),
+    streamFn: createRateLimitedStreamFn(options.models.streamSimple.bind(options.models), limiter),
     finishTurn: options.finishTurn,
     prepareNextTurnWithContext: options.prepareNextTurnWithContext,
   });
@@ -198,6 +224,11 @@ export async function polishText(
   const chunkSize = parseChunkSize(options.chunkSize ?? DEFAULT_CHUNK_SIZE);
   const resolvedSkills = await resolveInjectedSkills(options);
   const glossary = options.glossary ?? [];
+  const limiter = resolveRequestLimiter({
+    limiter: options.limiter,
+    maxConcurrency: options.maxConcurrency,
+    minRequestIntervalMs: options.minRequestIntervalMs,
+  });
 
   const textChunks = splitTranscriptIntoChunks(trimmed, { maxChunkChars: chunkSize });
   const chunkResults: ChunkPolishResult[] = [];
@@ -214,6 +245,7 @@ export async function polishText(
       options,
       resolvedSkills,
       glossary,
+      limiter,
       previousContext: i > 0 ? previousContext : undefined,
       reviewEnabled,
       enableGuardrails,
@@ -254,6 +286,7 @@ interface SingleChunkParams {
   options: PolishTextOptions;
   resolvedSkills: readonly PolishSkill[];
   glossary: readonly GlossaryEntry[];
+  limiter: RequestLimiter;
   previousContext?: string;
   reviewEnabled: boolean;
   enableGuardrails: boolean;
@@ -261,7 +294,7 @@ interface SingleChunkParams {
 }
 
 async function polishSingleChunk(chunk: TextChunk, params: SingleChunkParams): Promise<ChunkPolishResult> {
-  const { options, resolvedSkills, glossary, previousContext, reviewEnabled, enableGuardrails, maxAttempts } = params;
+  const { options, resolvedSkills, glossary, limiter, previousContext, reviewEnabled, enableGuardrails, maxAttempts } = params;
   const chunkMeta = { chunkIndex: chunk.index, chunkCount: chunk.total };
   const rounds: PolishRound[] = [];
   let currentAttempt = 0;
@@ -306,6 +339,7 @@ async function polishSingleChunk(chunk: TextChunk, params: SingleChunkParams): P
             systemPrompt: options.reviewSystemPrompt,
             thinkingLevel: options.reviewThinkingLevel ?? options.thinkingLevel,
             attempt,
+            limiter,
             signal: options.signal && signal ? AbortSignal.any([options.signal, signal]) : options.signal ?? signal,
             onEvent: options.onReviewEvent,
           });
@@ -341,6 +375,7 @@ async function polishSingleChunk(chunk: TextChunk, params: SingleChunkParams): P
     glossary,
     systemPrompt: options.systemPrompt,
     thinkingLevel: options.thinkingLevel,
+    limiter,
     finishTurn,
     prepareNextTurnWithContext,
     onTextDelta: options.onTextDelta,

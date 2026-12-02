@@ -16,6 +16,11 @@ import {
 import type { GlossaryEntry } from "./glossary.js";
 import type { FidelityCheckReport } from "./guardrails.js";
 import {
+  createRateLimitedStreamFn,
+  resolveRequestLimiter,
+  type RequestLimiter,
+} from "./limiter.js";
+import {
   buildReviewUserPrompt,
   composeReviewerSystemPrompt,
   REVIEWER_SYSTEM_PROMPT,
@@ -39,6 +44,9 @@ export interface ReviewPolishOptions {
   systemPrompt?: string;
   thinkingLevel?: ThinkingLevel;
   attempt?: number;
+  limiter?: RequestLimiter;
+  maxConcurrency?: number;
+  minRequestIntervalMs?: number;
   signal?: AbortSignal;
   onEvent?: (event: AgentEvent) => void;
 }
@@ -155,6 +163,12 @@ export async function reviewPolishDraft(
     submittedReview = review;
   });
 
+  const limiter = resolveRequestLimiter({
+    limiter: options.limiter,
+    maxConcurrency: options.maxConcurrency,
+    minRequestIntervalMs: options.minRequestIntervalMs,
+  });
+
   const reviewerAgent = new Agent({
     initialState: {
       systemPrompt: composeReviewerSystemPrompt(
@@ -166,7 +180,7 @@ export async function reviewPolishDraft(
       thinkingLevel: options.thinkingLevel ?? "off",
       tools: [submitReviewTool],
     },
-    streamFn: options.models.streamSimple.bind(options.models),
+    streamFn: createRateLimitedStreamFn(options.models.streamSimple.bind(options.models), limiter),
   });
 
   if (options.onEvent) {
