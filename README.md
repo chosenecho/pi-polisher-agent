@@ -31,12 +31,10 @@ npm run batch -- run --input <asr_transcripts_dir> --concurrency 4
 ## Architecture
 
 - `src/workflow.ts` — Semantic chunking loop, sliding `previous_context`, and Pi AgentLoop Polisher/Reviewer revision cycle.
-- `src/reviewer.ts` — Reviewer agent using `submit_review` tool (with JSON fallback).
-- `src/agent.ts` — Shared Agent prompt runner, abort handling, and `stopReason` validation.
-- `src/retry.ts` — Reusable upstream retry wrapper (SSE glitches, empty stops, misrouted refusals, transient 5xx/network backoff).
-- `src/markdown.ts` — Video ID/part parser, safe file naming, and lossless single/multi-part Markdown render/parse utilities.
-- `src/store.ts` — Native `node:sqlite` video-centric store (`videos` + `video_parts`) and legacy 8-table migrator.
-- `src/batch.ts` — Video-centric incremental batch CLI (`run` / `status` / `migrate`).
+- `src/reviewer.ts` — Reviewer agent (`submit_review` tool + JSON fallback) and shared prompt execution helper.
+- `src/retry.ts` — Upstream retry wrapper (SSE glitches, empty stops, misrouted refusals, transient 5xx/network backoff).
+- `src/store.ts` — Native `node:sqlite` video-centric store (`videos` + `video_parts`) and Markdown render/parse helpers.
+- `src/batch.ts` — Video-centric incremental batch CLI (`run` / `status`).
 - `src/index.ts` — Minimal single-document CLI (`--file`, positional text, or `stdin`).
 
 ## Verification

@@ -10,7 +10,6 @@ import {
   type Model,
   type Models,
 } from "@earendil-works/pi-ai";
-import { runAgentPrompt, throwIfAborted } from "./agent.js";
 import {
   extractTailContext,
   splitTranscriptIntoChunks,
@@ -23,7 +22,7 @@ import {
   POLISHER_SYSTEM_PROMPT,
   type ReviewResult,
 } from "./prompts.js";
-import { reviewPolishDraft } from "./reviewer.js";
+import { reviewPolishDraft, runAgentPrompt, throwIfAborted } from "./reviewer.js";
 
 export type { ReviewResult } from "./prompts.js";
 export { DEFAULT_CHUNK_SIZE, parseChunkSize } from "./chunker.js";

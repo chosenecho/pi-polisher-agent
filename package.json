@@ -7,7 +7,6 @@
   "scripts": {
     "polish": "tsx src/index.ts",
     "batch": "tsx src/batch.ts",
-    "migrate": "tsx src/batch.ts migrate",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "test": "tsx --test src/workflow.test.ts src/store.test.ts"

@@ -8,10 +8,10 @@ import {
 import {
   contentText,
   type Api,
+  type AssistantMessage,
   type Model,
   type Models,
 } from "@earendil-works/pi-ai";
-import { runAgentPrompt } from "./agent.js";
 import {
   buildReviewContinuationPrompt,
   buildReviewFormatRetryPrompt,
@@ -21,6 +21,52 @@ import {
 } from "./prompts.js";
 
 export type { ReviewResult } from "./prompts.js";
+
+export interface RunAgentPromptOptions {
+  label: string;
+  signal?: AbortSignal;
+  lengthHint?: string;
+}
+
+export function throwIfAborted(signal: AbortSignal | undefined, label: string): void {
+  if (signal?.aborted) {
+    const error = new Error(`${label}任务已取消。`, { cause: signal.reason });
+    error.name = "AbortError";
+    throw error;
+  }
+}
+
+export async function runAgentPrompt(
+  agent: Agent,
+  prompt: string,
+  options: RunAgentPromptOptions,
+): Promise<AssistantMessage> {
+  const { label, signal, lengthHint } = options;
+  throwIfAborted(signal, label);
+
+  const onAbort = () => agent.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await agent.prompt(prompt);
+    throwIfAborted(signal, label);
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+
+  for (let i = agent.state.messages.length - 1; i >= 0; i--) {
+    const message = agent.state.messages[i];
+    if (message.role === "assistant") {
+      if (message.stopReason === "length") {
+        throw new Error(lengthHint ? `${label}输出被截断 (length)。${lengthHint}` : `${label}输出被截断 (length)。`);
+      }
+      if (message.stopReason === "error" || message.stopReason === "aborted") {
+        throw new Error(message.errorMessage ?? `${label}任务异常终止 (${message.stopReason})`);
+      }
+      return message;
+    }
+  }
+  throw new Error(agent.state.errorMessage ?? `${label} Agent 未返回任何响应。`);
+}
 
 export const SUBMIT_REVIEW_TOOL_NAME = "submit_review";
 export const DEFAULT_REVIEW_MAX_CONTINUATIONS = 3;
