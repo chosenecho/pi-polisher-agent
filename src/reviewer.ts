@@ -1,60 +1,41 @@
 import {
   Agent,
-  type AgentEvent,
-  type AgentMessage,
+  type AgentLoopTurnUpdate,
   type AgentTool,
+  type FinishTurn,
   type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import {
   contentText,
   type Api,
-  type AssistantMessage,
   type Model,
   type Models,
-  type Usage,
 } from "@earendil-works/pi-ai";
-import type { GlossaryEntry } from "./glossary.js";
-import type { FidelityCheckReport } from "./guardrails.js";
+import { runAgentPrompt } from "./agent.js";
 import {
-  createRateLimitedStreamFn,
-  resolveRequestLimiter,
-  type RequestLimiter,
-} from "./limiter.js";
-import {
+  buildReviewContinuationPrompt,
+  buildReviewFormatRetryPrompt,
   buildReviewUserPrompt,
-  composeReviewerSystemPrompt,
   REVIEWER_SYSTEM_PROMPT,
   type ReviewResult,
 } from "./prompts.js";
-import type { PolishSkill } from "./skills.js";
 
 export type { ReviewResult } from "./prompts.js";
 
 export const SUBMIT_REVIEW_TOOL_NAME = "submit_review";
+export const DEFAULT_REVIEW_MAX_CONTINUATIONS = 3;
 
 export interface ReviewPolishOptions {
   models: Models;
   model: Model<Api>;
-  skills?: readonly PolishSkill[];
-  glossary?: readonly GlossaryEntry[];
   previousContext?: string;
-  fidelityChecks?: FidelityCheckReport;
+  previousReview?: ReviewResult;
   chunkIndex?: number;
   chunkCount?: number;
-  systemPrompt?: string;
   thinkingLevel?: ThinkingLevel;
   attempt?: number;
-  limiter?: RequestLimiter;
-  maxConcurrency?: number;
-  minRequestIntervalMs?: number;
+  maxContinuations?: number;
   signal?: AbortSignal;
-  onEvent?: (event: AgentEvent) => void;
-}
-
-export interface ReviewPolishOutput {
-  review: ReviewResult;
-  usage?: Usage;
-  messages: AgentMessage[];
 }
 
 interface RawReviewPayload {
@@ -67,16 +48,19 @@ interface RawReviewPayload {
 const SUBMIT_REVIEW_SCHEMA = {
   type: "object",
   properties: {
-    passed: { type: "boolean", description: "评审是否通过" },
+    passed: { type: "boolean", description: "是否通过审校（true 表示达标，false 表示需返工）" },
     summary: { type: "string", description: "一句话审校结论" },
     issues: { type: "array", items: { type: "string" }, description: "未通过时的具体问题清单" },
     suggestions: { type: "array", items: { type: "string" }, description: "给润色员的定点修改建议" },
   },
   required: ["passed", "summary"],
-  additionalProperties: false,
 } as const;
 
 function sanitizeStringList(value: unknown): string[] {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? [trimmed] : [];
+  }
   if (!Array.isArray(value)) return [];
   return value
     .filter((item): item is string => typeof item === "string")
@@ -84,11 +68,21 @@ function sanitizeStringList(value: unknown): string[] {
     .filter((item) => item.length > 0);
 }
 
+function parseOptionalBool(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true") return true;
+    if (normalized === "false") return false;
+  }
+  return undefined;
+}
+
 export function normalizeReviewResult(raw: RawReviewPayload): ReviewResult {
-  if (typeof raw.passed !== "boolean") {
+  const passed = parseOptionalBool(raw.passed);
+  if (passed === undefined) {
     throw new Error("评审结果缺少有效的布尔字段 passed。");
   }
-  const passed = raw.passed;
   const rawSummary = typeof raw.summary === "string" ? raw.summary.trim() : "";
   const summary = rawSummary || (passed ? "润色质量达标，评审通过。" : "润色质量未达标，需打回修订。");
   const issues = passed ? [] : sanitizeStringList(raw.issues);
@@ -120,26 +114,19 @@ export function parseReviewFromText(text: string): ReviewResult {
   return normalizeReviewResult(parsed as RawReviewPayload);
 }
 
-export function createSubmitReviewTool(
+function createSubmitReviewTool(
   onSubmit: (review: ReviewResult) => void,
 ): AgentTool<typeof SUBMIT_REVIEW_SCHEMA, ReviewResult> {
   return {
     name: SUBMIT_REVIEW_TOOL_NAME,
     label: "提交评审结论",
-    description: "提交对当前润色稿的二元评审结论（通过或不通过）及定点返工意见。",
+    description: "提交对当前润色稿的评审结论及定点修改建议。",
     parameters: SUBMIT_REVIEW_SCHEMA,
     async execute(_toolCallId, params) {
       const normalized = normalizeReviewResult(params as RawReviewPayload);
       onSubmit(normalized);
       return {
-        content: [
-          {
-            type: "text",
-            text: normalized.passed
-              ? `评审已提交：通过（${normalized.summary}）`
-              : `评审已提交：不通过（${normalized.summary}）`,
-          },
-        ],
+        content: [{ type: "text", text: `评审已提交：${normalized.passed ? "通过" : "不通过"}（${normalized.summary}）` }],
         details: normalized,
         terminate: true,
       };
@@ -147,78 +134,125 @@ export function createSubmitReviewTool(
   };
 }
 
+function trySalvageFromToolCalls(content: Array<{ type: string; name?: string; arguments?: unknown }>): ReviewResult | undefined {
+  for (const block of content) {
+    if (block.type === "toolCall" && block.name === SUBMIT_REVIEW_TOOL_NAME && block.arguments && typeof block.arguments === "object") {
+      try {
+        return normalizeReviewResult(block.arguments as RawReviewPayload);
+      } catch {
+        // continue trying
+      }
+    }
+  }
+  return undefined;
+}
+
+function summarizeAssistantFailure(message: { stopReason: string; content: Array<{ type: string; name?: string; text?: string; arguments?: unknown }> }): string {
+  const blockTypes = message.content.map((b) => b.type).join(",") || "empty";
+  const textSnippet = contentText(message.content as never).trim().slice(0, 180).replace(/\s+/g, " ");
+  const toolSnippet = message.content
+    .filter((b) => b.type === "toolCall")
+    .map((b) => `${b.name}(${JSON.stringify(b.arguments ?? {}).slice(0, 120)})`)
+    .join("; ");
+  const parts = [`stopReason=${message.stopReason}`, `blocks=[${blockTypes}]`];
+  if (toolSnippet) parts.push(`tools=${toolSnippet}`);
+  if (textSnippet) parts.push(`text="${textSnippet}"`);
+  return parts.join(", ");
+}
+
 export async function reviewPolishDraft(
   originalText: string,
   draftText: string,
   options: ReviewPolishOptions,
-): Promise<ReviewPolishOutput> {
-  if (options.signal?.aborted) {
-    const error = new Error("评审任务已取消。", { cause: options.signal.reason });
-    error.name = "AbortError";
-    throw error;
-  }
-
+): Promise<ReviewResult> {
+  const maxContinuations = Math.max(0, options.maxContinuations ?? DEFAULT_REVIEW_MAX_CONTINUATIONS);
   let submittedReview: ReviewResult | undefined;
-  const submitReviewTool = createSubmitReviewTool((review) => {
-    submittedReview = review;
-  });
+  let retryCount = 0;
+  let pendingPrompt: string | undefined;
 
-  const limiter = resolveRequestLimiter({
-    limiter: options.limiter,
-    maxConcurrency: options.maxConcurrency,
-    minRequestIntervalMs: options.minRequestIntervalMs,
-  });
+  const finishTurn: FinishTurn = async (turn) => {
+    if (submittedReview) return { action: "end" };
+    const { stopReason } = turn.message;
+    if (stopReason === "error" || stopReason === "aborted" || options.signal?.aborted) {
+      return { action: "end" };
+    }
+    const salvaged = trySalvageFromToolCalls(turn.message.content as Array<{ type: string; name?: string; arguments?: unknown }>);
+    if (salvaged) {
+      submittedReview = salvaged;
+      return { action: "end" };
+    }
+    if (stopReason === "length") {
+      if (retryCount >= maxContinuations) {
+        return { action: "end" };
+      }
+      retryCount += 1;
+      // If truncated tool calls already injected tool error results, AgentLoop continues automatically.
+      if (turn.toolResults.length === 0) {
+        pendingPrompt = buildReviewContinuationPrompt();
+        return { action: "continue" };
+      }
+      return undefined;
+    }
+    if (turn.toolResults.length > 0) {
+      if (retryCount >= maxContinuations) {
+        return { action: "end" };
+      }
+      retryCount += 1;
+      return undefined;
+    }
+    try {
+      submittedReview = parseReviewFromText(contentText(turn.message.content));
+      return { action: "end" };
+    } catch {
+      if (retryCount >= maxContinuations) {
+        return { action: "end" };
+      }
+      retryCount += 1;
+      pendingPrompt = buildReviewFormatRetryPrompt();
+      return { action: "continue" };
+    }
+  };
+
+  const prepareNextTurnWithContext = async (): Promise<AgentLoopTurnUpdate | undefined> => {
+    if (!pendingPrompt) return undefined;
+    const content = pendingPrompt;
+    pendingPrompt = undefined;
+    return {
+      messages: [
+        { role: "user", content, timestamp: Date.now() },
+      ],
+    };
+  };
 
   const reviewerAgent = new Agent({
     initialState: {
-      systemPrompt: composeReviewerSystemPrompt(
-        options.skills ?? [],
-        options.systemPrompt ?? REVIEWER_SYSTEM_PROMPT,
-        options.glossary ?? [],
-      ),
+      systemPrompt: REVIEWER_SYSTEM_PROMPT,
       model: options.model,
       thinkingLevel: options.thinkingLevel ?? "off",
-      tools: [submitReviewTool],
+      tools: [createSubmitReviewTool((review) => { submittedReview = review; })],
     },
-    streamFn: createRateLimitedStreamFn(options.models.streamSimple.bind(options.models), limiter),
+    streamFn: options.models.streamSimple.bind(options.models),
+    finishTurn,
+    prepareNextTurnWithContext,
   });
 
-  if (options.onEvent) {
-    reviewerAgent.subscribe((event) => options.onEvent?.(event));
-  }
+  const lastAssistant = await runAgentPrompt(
+    reviewerAgent,
+    buildReviewUserPrompt(originalText, draftText, options.attempt ?? 1, {
+      previousContext: options.previousContext,
+      previousReview: options.previousReview,
+      chunkIndex: options.chunkIndex,
+      chunkCount: options.chunkCount,
+    }),
+    { label: "评审", signal: options.signal },
+  );
 
-  const onAbort = () => reviewerAgent.abort();
-  options.signal?.addEventListener("abort", onAbort, { once: true });
+  if (submittedReview) return submittedReview;
   try {
-    await reviewerAgent.prompt(
-      buildReviewUserPrompt(originalText, draftText, options.attempt ?? 1, {
-        previousContext: options.previousContext,
-        fidelityChecks: options.fidelityChecks,
-        chunkIndex: options.chunkIndex,
-        chunkCount: options.chunkCount,
-      }),
-    );
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
+    return parseReviewFromText(contentText(lastAssistant.content));
+  } catch (error) {
+    const base = error instanceof Error ? error.message : String(error);
+    const diag = summarizeAssistantFailure(lastAssistant as never);
+    throw new Error(`${base} [${diag}]`);
   }
-
-  const lastAssistant = [...reviewerAgent.state.messages]
-    .reverse()
-    .find((msg): msg is AssistantMessage => msg.role === "assistant");
-  if (!lastAssistant) {
-    throw new Error(reviewerAgent.state.errorMessage ?? "评审 Agent 未返回任何响应。");
-  }
-  if (lastAssistant.stopReason === "length") {
-    throw new Error("评审输出被截断 (length)。");
-  }
-  if (lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") {
-    throw new Error(lastAssistant.errorMessage ?? `评审任务异常终止 (${lastAssistant.stopReason})`);
-  }
-
-  const review = submittedReview ?? parseReviewFromText(contentText(lastAssistant.content));
-  return {
-    review,
-    usage: lastAssistant.usage,
-    messages: [...reviewerAgent.state.messages],
-  };
 }

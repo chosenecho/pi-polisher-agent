@@ -1,7 +1,7 @@
-import "./cli.test.js";
-import "./evaluation.test.js";
-import "./limiter.test.js";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   contentText,
@@ -10,155 +10,229 @@ import {
   fauxProvider,
   fauxText,
   fauxToolCall,
-  getCurrentSystemPrompt,
 } from "@earendil-works/pi-ai";
 import { extractTailContext, splitTranscriptIntoChunks } from "./chunker.js";
-import { parseGlossaryText } from "./glossary.js";
-import { runFidelityChecks } from "./guardrails.js";
-import { POLISHER_SYSTEM_PROMPT } from "./prompts.js";
+import { runCli } from "./index.js";
 import { parseReviewFromText, SUBMIT_REVIEW_TOOL_NAME } from "./reviewer.js";
-import { polishText, TruncatedOutputError, type PolishLoopEvent } from "./workflow.js";
+import { polishText, stitchContinuation, type PolishLoopEvent } from "./workflow.js";
 
-test("polishText single-pass streams text without review and injects skills + glossary", async () => {
-  const faux = fauxProvider({ provider: "faux-polisher" });
+test("dual-agent loop retries on rejection and passes on revision", async () => {
+  const faux = fauxProvider({ provider: "faux" });
   const models = createModels();
   models.setProvider(faux.provider);
 
-  let systemPrompt = "";
+  const prompts: string[] = [];
+  const reviewPrompts: string[] = [];
   faux.setResponses([
+    // Round 1 polish
     (ctx) => {
-      systemPrompt = getCurrentSystemPrompt(ctx.messages) ?? "";
-      return fauxAssistantMessage([fauxText("百炼平台接口超时问题已定位。")]);
+      prompts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([fauxText("我们已经取消测试了。")]);
+    },
+    // Round 1 review -> reject
+    (ctx) => {
+      reviewPrompts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([
+        fauxToolCall(SUBMIT_REVIEW_TOOL_NAME, {
+          passed: false,
+          summary: "否定逻辑被反转",
+          issues: ["原文为“没有取消测试”，润色稿写成了“已经取消测试”"],
+          suggestions: ["改回“我们没有取消测试，只是今天暂停运行。”"],
+        }),
+      ]);
+    },
+    // Round 2 polish (revision)
+    (ctx) => {
+      prompts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([fauxText("我们没有取消测试，只是今天暂不运行。")]);
+    },
+    // Round 2 review -> pass
+    (ctx) => {
+      reviewPrompts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([
+        fauxToolCall(SUBMIT_REVIEW_TOOL_NAME, {
+          passed: true,
+          summary: "语义准确，书面化自然",
+          issues: [],
+          suggestions: [],
+        }),
+      ]);
     },
   ]);
 
-  const deltas: string[] = [];
-  const glossary = parseGlossaryText("白莲 -> 百炼 | 阿里云大模型平台");
-  const result = await polishText("嗯那个白莲平台接口超时问题已经定位了。", {
+  const events: PolishLoopEvent["type"][] = [];
+  const result = await polishText("嗯我们没有取消测试，只是今天先不跑。", {
     models,
     model: faux.getModel(),
-    skillNames: ["formal"],
-    glossary,
-    review: false,
-    onTextDelta: (d) => deltas.push(d),
+    maxAttempts: 3,
+    onLoopEvent: (event) => events.push(event.type),
   });
 
-  assert.ok(systemPrompt.startsWith(POLISHER_SYSTEM_PROMPT));
-  assert.match(systemPrompt, /<glossary>/);
-  assert.match(systemPrompt, /<skill name="formal"/);
-  assert.equal(result.status, "unreviewed");
-  assert.equal(result.polishedText, "百炼平台接口超时问题已定位。");
-  assert.equal(deltas.join(""), result.polishedText);
-  assert.equal(faux.state.callCount, 1);
+  assert.equal(result.passed, true);
+  assert.equal(result.attempts, 2);
+  assert.equal(result.polishedText, "我们没有取消测试，只是今天暂不运行。");
+  assert.match(prompts[1], /否定逻辑被反转/);
+  assert.doesNotMatch(reviewPrompts[0], /<previous_review>/);
+  assert.match(reviewPrompts[1], /<previous_review>[\s\S]*否定逻辑被反转/);
+  assert.deepEqual(events, [
+    "polish_start",
+    "review_start",
+    "review_complete",
+    "retry_scheduled",
+    "polish_start",
+    "review_start",
+    "review_complete",
+  ]);
 });
 
-test("polishText dual-agent review loop retries on rejection and passes on revision", async () => {
-  const polisher = fauxProvider({ provider: "faux-p" });
-  const reviewer = fauxProvider({ provider: "faux-r" });
-  const models = createModels();
-  models.setProvider(polisher.provider);
-  models.setProvider(reviewer.provider);
+test("chunking passes polished previous_context on pass and falls back to original on fail", async () => {
+  const raw = "第一段口语原文，甲组负责前期调研。\n\n第二段口语原文，他们下周提交报告。\n\n第三段口语原文，结论待评审。";
+  const chunks = splitTranscriptIntoChunks(raw, { maxChunkChars: 24 });
+  assert.equal(chunks.length, 3);
 
-  polisher.setResponses([
-    () => fauxAssistantMessage([fauxText("延迟降低了很多。")]),
-    () => fauxAssistantMessage([fauxText("延迟降低了 30%。")]),
+  const faux = fauxProvider({ provider: "faux" });
+  const models = createModels();
+  models.setProvider(faux.provider);
+
+  const polishPrompts: string[] = [];
+  faux.setResponses([
+    // Chunk 1 polish + pass
+    (ctx) => {
+      polishPrompts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([fauxText("第一段润色定稿：甲组负责前期调研。")]);
+    },
+    () => fauxAssistantMessage([fauxToolCall(SUBMIT_REVIEW_TOOL_NAME, { passed: true, summary: "通过" })]),
+    // Chunk 2 polish + fail (maxAttempts = 1)
+    (ctx) => {
+      polishPrompts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([fauxText("第二段错误润色：乙组下周提交报告。")]);
+    },
+    () => fauxAssistantMessage([fauxToolCall(SUBMIT_REVIEW_TOOL_NAME, { passed: false, summary: "主体错误" })]),
+    // Chunk 3 polish + pass
+    (ctx) => {
+      polishPrompts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([fauxText("第三段润色定稿：结论待评审。")]);
+    },
+    () => fauxAssistantMessage([fauxToolCall(SUBMIT_REVIEW_TOOL_NAME, { passed: true, summary: "通过" })]),
   ]);
-  reviewer.setResponses([
-    () =>
-      fauxAssistantMessage([
-        fauxToolCall(SUBMIT_REVIEW_TOOL_NAME, {
-          passed: false,
-          summary: "遗漏关键数值 30%",
-          issues: ["原文中的 30% 未保留"],
-          suggestions: ["补回 30%"],
-        }),
-      ]),
+
+  const result = await polishText(raw, {
+    models,
+    model: faux.getModel(),
+    chunkSize: 24,
+    maxAttempts: 1,
+  });
+
+  assert.equal(result.passed, false);
+  assert.equal(result.chunks.length, 3);
+  assert.ok(polishPrompts[1].includes(extractTailContext("第一段润色定稿：甲组负责前期调研。")));
+  assert.ok(polishPrompts[2].includes(extractTailContext(chunks[1].text)));
+  assert.ok(!polishPrompts[2].includes("第二段错误润色"));
+});
+
+test("reviewer JSON fallback works and truncated polish output throws", async () => {
+  const parsed = parseReviewFromText('```json\n{"passed": false, "summary": "漏掉数字"}\n```');
+  assert.equal(parsed.passed, false);
+  assert.deepEqual(parsed.issues, ["漏掉数字"]);
+
+  const faux = fauxProvider({ provider: "faux" });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([
+    () => fauxAssistantMessage([fauxText("被截断的正文")], { stopReason: "length" }),
+  ]);
+
+  await assert.rejects(
+    () => polishText("一段待润色文本", { models, model: faux.getModel(), maxContinuations: 0 }),
+    /截断/,
+  );
+
+  const aborted = new AbortController();
+  aborted.abort("user cancel");
+  await assert.rejects(
+    () => polishText("一段待润色文本", { models, model: faux.getModel(), signal: aborted.signal }),
+    (error: unknown) => error instanceof Error && error.name === "AbortError",
+  );
+});
+
+test("length truncation continues seamlessly for both polisher and reviewer", async () => {
+  assert.equal(stitchContinuation("前半句已经写到这里，", "已经写到这里，后半句继续写完。"), "前半句已经写到这里，后半句继续写完。");
+
+  const faux = fauxProvider({ provider: "faux" });
+  const models = createModels();
+  models.setProvider(faux.provider);
+
+  const reviewDrafts: string[] = [];
+  faux.setResponses([
+    // Turn 1: thinking burned token budget -> empty text + length
+    () => fauxAssistantMessage([], { stopReason: "length" }),
+    // Turn 2: partial text + length
+    () => fauxAssistantMessage([fauxText("第一部分已经写到这里，")], { stopReason: "length" }),
+    // Turn 3: continuation with slight overlap -> stop
+    () => fauxAssistantMessage([fauxText("已经写到这里，第二部分顺利收尾。")], { stopReason: "stop" }),
+    // Review turn 1: truncated before tool call -> length
+    (ctx) => {
+      reviewDrafts.push(contentText(ctx.messages.at(-1)!.content));
+      return fauxAssistantMessage([], { stopReason: "length" });
+    },
+    // Review turn 2: prose without tool call or JSON -> auto-nudge
+    () => fauxAssistantMessage([fauxText("我已完成审校，结论是通过。")], { stopReason: "stop" }),
+    // Review turn 3: submits review
     () =>
       fauxAssistantMessage([
         fauxToolCall(SUBMIT_REVIEW_TOOL_NAME, {
           passed: true,
-          summary: "语义与数值均已保真",
+          summary: "续写拼接完整，语义保真",
         }),
       ]),
   ]);
 
-  const events: string[] = [];
-  const result = await polishText("嗯，其实延迟降低了 30%。", {
+  const events: PolishLoopEvent["type"][] = [];
+  const result = await polishText("一段很长的原始文本。", {
     models,
-    model: polisher.getModel(),
-    reviewModels: models,
-    reviewModel: reviewer.getModel(),
-    maxAttempts: 3,
-    onLoopEvent: (ev: PolishLoopEvent) => events.push(ev.type),
+    model: faux.getModel(),
+    maxAttempts: 2,
+    maxContinuations: 3,
+    onLoopEvent: (event) => events.push(event.type),
   });
 
-  assert.equal(result.status, "passed");
-  assert.equal(result.attempts, 2);
-  assert.equal(result.polishedText, "延迟降低了 30%。");
-  assert.ok(result.rounds[0].fidelityChecks?.missingNumbers.includes("30%"));
-  assert.ok(events.includes("retry_scheduled"));
-});
-
-test("chunking splits long transcripts and passes sliding previous_context between chunks", async () => {
-  const chunks = splitTranscriptIntoChunks("第一段内容比较长。\n\n第二段内容也很长。", { maxChunkChars: 12 });
-  assert.equal(chunks.length, 2);
-  assert.ok(extractTailContext("前文第一句。前文第二句。", 12).includes("前文第二句"));
-
-  const polisher = fauxProvider({ provider: "faux-chunk" });
-  const models = createModels();
-  models.setProvider(polisher.provider);
-
-  const userPrompts: string[] = [];
-  polisher.setResponses([
-    (ctx) => {
-      userPrompts.push(contentText(ctx.messages.find((m) => m.role === "user")!.content));
-      return fauxAssistantMessage([fauxText("第一段润色结果。")]);
-    },
-    (ctx) => {
-      userPrompts.push(contentText(ctx.messages.find((m) => m.role === "user")!.content));
-      return fauxAssistantMessage([fauxText("第二段润色结果。")]);
-    },
+  assert.equal(result.passed, true);
+  assert.equal(result.attempts, 1);
+  assert.equal(result.polishedText, "第一部分已经写到这里，第二部分顺利收尾。");
+  assert.match(reviewDrafts[0], /第一部分已经写到这里，第二部分顺利收尾。/);
+  assert.deepEqual(events, [
+    "polish_start",
+    "continue_scheduled",
+    "continue_scheduled",
+    "review_start",
+    "review_complete",
   ]);
-
-  const result = await polishText("第一段内容比较长。\n\n第二段内容也很长。", {
-    models,
-    model: polisher.getModel(),
-    chunkSize: 12,
-    review: false,
-  });
-
-  assert.equal(result.chunks.length, 2);
-  assert.equal(result.polishedText, "第一段润色结果。\n\n第二段润色结果。");
-  assert.match(userPrompts[1], /<previous_context>/);
 });
 
-test("guardrails detect missing numbers, missing terms, chatty preamble, and unfixed glossary aliases", () => {
-  const report = runFidelityChecks(
-    "我们在 Qwen3 上把延迟降到了 120ms，白莲平台稳定运行。",
-    "好的，以下是润色后的文本：我们把延迟降到了很低，白莲平台稳定运行。",
-    { glossary: [{ term: "百炼", aliases: ["白莲"] }] },
-  );
-  const codes = report.alerts.map((a) => a.code);
-  assert.ok(codes.includes("missing_numbers"));
-  assert.ok(codes.includes("missing_terms"));
-  assert.ok(codes.includes("chatty_preamble"));
-  assert.ok(codes.includes("unfixed_glossary_alias"));
-});
+test("CLI reads --file and writes --output", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-polisher-cli-"));
+  try {
+    const inFile = join(dir, "raw.txt");
+    const outFile = join(dir, "polished.txt");
+    await writeFile(inFile, "嗯这个接口延迟降了一半。", "utf-8");
 
-test("reviewer JSON fallback parses fenced JSON and truncated polish throws TruncatedOutputError", async () => {
-  const parsed = parseReviewFromText('```json\n{"passed": false, "summary": "漏字"}\n```');
-  assert.equal(parsed.passed, false);
-  assert.deepEqual(parsed.issues, ["漏字"]);
+    const faux = fauxProvider({ provider: "faux" });
+    const models = createModels();
+    models.setProvider(faux.provider);
 
-  const faux = fauxProvider({ provider: "faux-trunc" });
-  const models = createModels();
-  models.setProvider(faux.provider);
-  faux.setResponses([
-    () => fauxAssistantMessage([fauxText("半截文本")], { stopReason: "length" }),
-  ]);
+    const code = await runCli(["--file", inFile, "--output", outFile], {
+      resolveModelConfig: async () => ({ models, model: faux.getModel(), thinkingLevel: "off" }),
+      polishText: async () => ({
+        polishedText: "该接口延迟降低了一半。",
+        passed: true,
+        attempts: 1,
+        chunks: [],
+      }),
+    });
 
-  await assert.rejects(
-    polishText("测试截断", { models, model: faux.getModel(), review: false }),
-    TruncatedOutputError,
-  );
+    assert.equal(code, 0);
+    assert.equal((await readFile(outFile, "utf-8")).trim(), "该接口延迟降低了一半。");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

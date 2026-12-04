@@ -6,11 +6,11 @@
   "main": "dist/index.js",
   "scripts": {
     "polish": "tsx src/index.ts",
-    "dev": "tsx src/index.ts",
+    "batch": "tsx src/batch.ts",
+    "migrate": "tsx src/batch.ts migrate",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "eval": "tsx src/eval.ts",
-    "test": "tsx --test src/workflow.test.ts"
+    "test": "tsx --test src/workflow.test.ts src/store.test.ts"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "^1.6.0",
