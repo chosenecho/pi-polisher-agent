@@ -1,17 +1,5 @@
-import {
-  Agent,
-  type AgentLoopTurnUpdate,
-  type AgentTool,
-  type FinishTurn,
-  type ThinkingLevel,
-} from "@earendil-works/pi-agent-core";
-import {
-  contentText,
-  type Api,
-  type AssistantMessage,
-  type Model,
-  type Models,
-} from "@earendil-works/pi-ai";
+import type { ModelThinkingLevel as ThinkingLevel } from "@earendil-works/pi-ai";
+import { contentText, type Api, type AssistantMessage, type Context, type Model, type Models } from "@earendil-works/pi-ai";
 import {
   buildReviewContinuationPrompt,
   buildReviewFormatRetryPrompt,
@@ -22,12 +10,6 @@ import {
 
 export type { ReviewResult } from "./prompts.js";
 
-export interface RunAgentPromptOptions {
-  label: string;
-  signal?: AbortSignal;
-  lengthHint?: string;
-}
-
 export function throwIfAborted(signal: AbortSignal | undefined, label: string): void {
   if (signal?.aborted) {
     const error = new Error(`${label}任务已取消。`, { cause: signal.reason });
@@ -36,42 +18,46 @@ export function throwIfAborted(signal: AbortSignal | undefined, label: string): 
   }
 }
 
-export async function runAgentPrompt(
-  agent: Agent,
-  prompt: string,
-  options: RunAgentPromptOptions,
-): Promise<AssistantMessage> {
-  const { label, signal, lengthHint } = options;
-  throwIfAborted(signal, label);
+type SessionOptions = Pick<ReviewPolishOptions, "model" | "models" | "signal" | "thinkingLevel">;
 
-  const onAbort = () => agent.abort();
-  signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    await agent.prompt(prompt);
+export function conversation(options: SessionOptions, label: string, systemPrompt: string, tools?: Context["tools"]) {
+  const { models, model, signal, thinkingLevel } = options;
+  const messages: Context["messages"] = [];
+  return async (prompt: string): Promise<AssistantMessage> => {
     throwIfAborted(signal, label);
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-  }
-
-  for (let i = agent.state.messages.length - 1; i >= 0; i--) {
-    const message = agent.state.messages[i];
-    if (message.role === "assistant") {
-      if (message.stopReason === "length") {
-        throw new Error(lengthHint ? `${label}输出被截断 (length)。${lengthHint}` : `${label}输出被截断 (length)。`);
-      }
-      if (message.stopReason === "error" || message.stopReason === "aborted") {
-        throw new Error(message.errorMessage ?? `${label}任务异常终止 (${message.stopReason})`);
-      }
-      return message;
+    messages.push({ role: "user", content: prompt, timestamp: Date.now() });
+    const stream = models.streamSimple(model, { systemPrompt, messages: [...messages], tools }, {
+      signal, reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+    });
+    const message = await stream.result();
+    throwIfAborted(signal, label);
+    if (message.stopReason === "error" || message.stopReason === "aborted") {
+      throw new Error(message.errorMessage || label + "任务异常终止");
     }
-  }
-  throw new Error(agent.state.errorMessage ?? `${label} Agent 未返回任何响应。`);
+    if (!tools && (message.stopReason === "toolUse" || message.content.some(b => b.type === "toolCall"))) {
+      throw new Error(label + "收到未请求的工具调用。");
+    }
+    if (/Inappropriate input\/output rejected for security reasons[.。]?\s*$/i.test(contentText(message.content))) {
+      throw new Error(label + "响应被上游拒绝，未完成的内容已隔离，请人工核对。");
+    }
+    messages.push(message);
+    // Every tool invocation needs a matching response before a follow-up turn.
+    for (const block of message.content) {
+      if (block.type === "toolCall") messages.push({
+        role: "toolResult", toolCallId: block.id, toolName: block.name, timestamp: Date.now(),
+        content: [{ type: "text", text: "请按要求重新提交。" }],
+        isError: true,
+      });
+    }
+    return message;
+  };
 }
 
 export const SUBMIT_REVIEW_TOOL_NAME = "submit_review";
 export const DEFAULT_REVIEW_MAX_CONTINUATIONS = 3;
 
 export interface ReviewPolishOptions {
+  reviewerPrompt?: string;
   models: Models;
   model: Model<Api>;
   previousContext?: string;
@@ -160,145 +146,32 @@ export function parseReviewFromText(text: string): ReviewResult {
   return normalizeReviewResult(parsed as RawReviewPayload);
 }
 
-function createSubmitReviewTool(
-  onSubmit: (review: ReviewResult) => void,
-): AgentTool<typeof SUBMIT_REVIEW_SCHEMA, ReviewResult> {
-  return {
-    name: SUBMIT_REVIEW_TOOL_NAME,
-    label: "提交评审结论",
-    description: "提交对当前润色稿的评审结论及定点修改建议。",
-    parameters: SUBMIT_REVIEW_SCHEMA,
-    async execute(_toolCallId, params) {
-      const normalized = normalizeReviewResult(params as RawReviewPayload);
-      onSubmit(normalized);
-      return {
-        content: [{ type: "text", text: `评审已提交：${normalized.passed ? "通过" : "不通过"}（${normalized.summary}）` }],
-        details: normalized,
-        terminate: true,
-      };
-    },
-  };
-}
-
-function trySalvageFromToolCalls(content: Array<{ type: string; name?: string; arguments?: unknown }>): ReviewResult | undefined {
-  for (const block of content) {
-    if (block.type === "toolCall" && block.name === SUBMIT_REVIEW_TOOL_NAME && block.arguments && typeof block.arguments === "object") {
-      try {
-        return normalizeReviewResult(block.arguments as RawReviewPayload);
-      } catch {
-        // continue trying
-      }
-    }
-  }
-  return undefined;
-}
-
-function summarizeAssistantFailure(message: { stopReason: string; content: Array<{ type: string; name?: string; text?: string; arguments?: unknown }> }): string {
-  const blockTypes = message.content.map((b) => b.type).join(",") || "empty";
-  const textSnippet = contentText(message.content as never).trim().slice(0, 180).replace(/\s+/g, " ");
-  const toolSnippet = message.content
-    .filter((b) => b.type === "toolCall")
-    .map((b) => `${b.name}(${JSON.stringify(b.arguments ?? {}).slice(0, 120)})`)
-    .join("; ");
-  const parts = [`stopReason=${message.stopReason}`, `blocks=[${blockTypes}]`];
-  if (toolSnippet) parts.push(`tools=${toolSnippet}`);
-  if (textSnippet) parts.push(`text="${textSnippet}"`);
-  return parts.join(", ");
-}
+const submitReview = {
+  name: SUBMIT_REVIEW_TOOL_NAME,
+  description: "提交对当前润色稿的审校结论及定点修改建议。",
+  parameters: SUBMIT_REVIEW_SCHEMA,
+};
 
 export async function reviewPolishDraft(
-  originalText: string,
-  draftText: string,
-  options: ReviewPolishOptions,
+  originalText: string, draftText: string, options: ReviewPolishOptions,
 ): Promise<ReviewResult> {
-  const maxContinuations = Math.max(0, options.maxContinuations ?? DEFAULT_REVIEW_MAX_CONTINUATIONS);
-  let submittedReview: ReviewResult | undefined;
-  let retryCount = 0;
-  let pendingPrompt: string | undefined;
-
-  const finishTurn: FinishTurn = async (turn) => {
-    if (submittedReview) return { action: "end" };
-    const { stopReason } = turn.message;
-    if (stopReason === "error" || stopReason === "aborted" || options.signal?.aborted) {
-      return { action: "end" };
-    }
-    const salvaged = trySalvageFromToolCalls(turn.message.content as Array<{ type: string; name?: string; arguments?: unknown }>);
-    if (salvaged) {
-      submittedReview = salvaged;
-      return { action: "end" };
-    }
-    if (stopReason === "length") {
-      if (retryCount >= maxContinuations) {
-        return { action: "end" };
-      }
-      retryCount += 1;
-      // If truncated tool calls already injected tool error results, AgentLoop continues automatically.
-      if (turn.toolResults.length === 0) {
-        pendingPrompt = buildReviewContinuationPrompt();
-        return { action: "continue" };
-      }
-      return undefined;
-    }
-    if (turn.toolResults.length > 0) {
-      if (retryCount >= maxContinuations) {
-        return { action: "end" };
-      }
-      retryCount += 1;
-      return undefined;
+  const ask = conversation(options, "评审", options.reviewerPrompt ?? REVIEWER_SYSTEM_PROMPT, [submitReview]);
+  const limit = Math.max(0, options.maxContinuations ?? DEFAULT_REVIEW_MAX_CONTINUATIONS);
+  let prompt = buildReviewUserPrompt(originalText, draftText, options.attempt, options);
+  for (let n = 0; ; n++) {
+    const message = await ask(prompt);
+    if (message.stopReason === "length") {
+      if (n >= limit) throw new Error("评审输出被截断 (length)。");
+      prompt = buildReviewContinuationPrompt();
+      continue;
     }
     try {
-      submittedReview = parseReviewFromText(contentText(turn.message.content));
-      return { action: "end" };
-    } catch {
-      if (retryCount >= maxContinuations) {
-        return { action: "end" };
-      }
-      retryCount += 1;
-      pendingPrompt = buildReviewFormatRetryPrompt();
-      return { action: "continue" };
+      const calls = message.content.filter(b => b.type === "toolCall");
+      if (calls.length && (calls.length !== 1 || calls[0].name !== SUBMIT_REVIEW_TOOL_NAME)) throw new Error("评审工具调用无效或重复。");
+      return calls.length ? normalizeReviewResult(calls[0].arguments) : parseReviewFromText(contentText(message.content));
+    } catch (error) {
+      if (n >= limit) throw error;
+      prompt = buildReviewFormatRetryPrompt();
     }
-  };
-
-  const prepareNextTurnWithContext = async (): Promise<AgentLoopTurnUpdate | undefined> => {
-    if (!pendingPrompt) return undefined;
-    const content = pendingPrompt;
-    pendingPrompt = undefined;
-    return {
-      messages: [
-        { role: "user", content, timestamp: Date.now() },
-      ],
-    };
-  };
-
-  const reviewerAgent = new Agent({
-    initialState: {
-      systemPrompt: REVIEWER_SYSTEM_PROMPT,
-      model: options.model,
-      thinkingLevel: options.thinkingLevel ?? "off",
-      tools: [createSubmitReviewTool((review) => { submittedReview = review; })],
-    },
-    streamFn: options.models.streamSimple.bind(options.models),
-    finishTurn,
-    prepareNextTurnWithContext,
-  });
-
-  const lastAssistant = await runAgentPrompt(
-    reviewerAgent,
-    buildReviewUserPrompt(originalText, draftText, options.attempt ?? 1, {
-      previousContext: options.previousContext,
-      previousReview: options.previousReview,
-      chunkIndex: options.chunkIndex,
-      chunkCount: options.chunkCount,
-    }),
-    { label: "评审", signal: options.signal },
-  );
-
-  if (submittedReview) return submittedReview;
-  try {
-    return parseReviewFromText(contentText(lastAssistant.content));
-  } catch (error) {
-    const base = error instanceof Error ? error.message : String(error);
-    const diag = summarizeAssistantFailure(lastAssistant as never);
-    throw new Error(`${base} [${diag}]`);
   }
 }

@@ -66,45 +66,12 @@ export interface VideoPartRow {
   updatedAt: string;
 }
 
-export interface UpsertPartInput {
-  sourceGroup: string;
-  videoId: string;
-  partIndex: number;
-  sourceVideoId: string;
-  partTitle: string | null;
-  sourceFile: string;
-  sourceSha256: string;
-  inputChars: number;
-  status: PartStatus;
-  modelId?: string | null;
-  chunkSize?: number;
-  totalChunks?: number;
-  completedChunks?: number;
-  attempts?: number;
-  outputChars?: number;
-  outputSha256?: string | null;
-  error?: string | null;
-  updatedAt?: string;
-}
+type RequiredPartFields = "sourceGroup" | "videoId" | "partIndex" | "sourceVideoId" | "partTitle"
+  | "sourceFile" | "sourceSha256" | "inputChars" | "status";
 
-export interface WorkspaceSummary {
-  totalVideos: number;
-  completedVideos: number;
-  partialVideos: number;
-  failedVideos: number;
-  pendingVideos: number;
-  totalParts: number;
-  completedParts: number;
-  failedParts: number;
-  pendingParts: number;
-  byGroup: Array<{
-    sourceGroup: string;
-    videos: number;
-    completedVideos: number;
-    parts: number;
-    outputChars: number;
-  }>;
-}
+export type UpsertPartInput = Pick<VideoPartRow, RequiredPartFields> & Partial<VideoPartRow>;
+
+export type WorkspaceSummary = ReturnType<WorkspaceStore["getSummary"]>;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS videos (
@@ -278,45 +245,19 @@ export async function writeFileAtomic(filePath: string, content: string): Promis
   await rename(tmpPath, filePath);
 }
 
-function mapVideo(r: Record<string, unknown>): VideoRow {
-  return {
-    sourceGroup: String(r.source_group),
-    videoId: String(r.video_id),
-    publishDate: r.publish_date == null ? null : String(r.publish_date),
-    title: String(r.title),
-    partCount: Number(r.part_count),
-    status: String(r.status) as VideoStatus,
-    modelId: r.model_id == null ? null : String(r.model_id),
-    inputChars: Number(r.input_chars),
-    outputChars: Number(r.output_chars),
-    outputPath: r.output_path == null ? null : String(r.output_path),
-    outputSha256: r.output_sha256 == null ? null : String(r.output_sha256),
-    updatedAt: String(r.updated_at),
-  };
-}
+// Alias SQLite columns at the query boundary. Keep the stored schema unchanged.
+const VIDEO_FIELDS = `
+  source_group AS sourceGroup, video_id AS videoId, publish_date AS publishDate,
+  title, part_count AS partCount, status, model_id AS modelId, input_chars AS inputChars,
+  output_chars AS outputChars, output_path AS outputPath, output_sha256 AS outputSha256,
+  updated_at AS updatedAt`;
 
-function mapPart(r: Record<string, unknown>): VideoPartRow {
-  return {
-    sourceGroup: String(r.source_group),
-    videoId: String(r.video_id),
-    partIndex: Number(r.part_index),
-    sourceVideoId: String(r.source_video_id),
-    partTitle: r.part_title == null ? null : String(r.part_title),
-    sourceFile: String(r.source_file),
-    sourceSha256: String(r.source_sha256),
-    inputChars: Number(r.input_chars),
-    status: String(r.status) as PartStatus,
-    modelId: r.model_id == null ? null : String(r.model_id),
-    chunkSize: Number(r.chunk_size),
-    totalChunks: Number(r.total_chunks),
-    completedChunks: Number(r.completed_chunks),
-    attempts: Number(r.attempts),
-    outputChars: Number(r.output_chars),
-    outputSha256: r.output_sha256 == null ? null : String(r.output_sha256),
-    error: r.error == null ? null : String(r.error),
-    updatedAt: String(r.updated_at),
-  };
-}
+const PART_FIELDS = `
+  source_group AS sourceGroup, video_id AS videoId, part_index AS partIndex,
+  source_video_id AS sourceVideoId, part_title AS partTitle, source_file AS sourceFile,
+  source_sha256 AS sourceSha256, input_chars AS inputChars, status, model_id AS modelId,
+  chunk_size AS chunkSize, total_chunks AS totalChunks, completed_chunks AS completedChunks,
+  attempts, output_chars AS outputChars, output_sha256 AS outputSha256, error, updated_at AS updatedAt`;
 
 export class WorkspaceStore {
   private readonly db: DatabaseSync;
@@ -345,6 +286,7 @@ export class WorkspaceStore {
         `INSERT INTO videos (source_group, video_id, publish_date, title, part_count, status, updated_at)
          VALUES (?, ?, ?, ?, 0, 'pending', ?)
          ON CONFLICT(source_group, video_id) DO UPDATE SET
+           status = 'pending',
            publish_date = COALESCE(excluded.publish_date, videos.publish_date),
            title = excluded.title,
            updated_at = excluded.updated_at`,
@@ -446,20 +388,20 @@ export class WorkspaceStore {
   }
 
   getVideo(sourceGroup: string, videoId: string): VideoRow | null {
-    const r = this.db
-      .prepare("SELECT * FROM videos WHERE source_group = ? AND video_id = ?")
-      .get(sourceGroup, videoId) as Record<string, unknown> | undefined;
-    return r ? mapVideo(r) : null;
+    const row = this.db
+      .prepare(`SELECT ${VIDEO_FIELDS} FROM videos WHERE source_group = ? AND video_id = ?`)
+      .get(sourceGroup, videoId);
+    return row ? { ...row } as unknown as VideoRow : null;
   }
 
   getVideoParts(sourceGroup: string, videoId: string): VideoPartRow[] {
-    const rows = this.db
-      .prepare("SELECT * FROM video_parts WHERE source_group = ? AND video_id = ? ORDER BY part_index ASC")
-      .all(sourceGroup, videoId) as Array<Record<string, unknown>>;
-    return rows.map(mapPart);
+    return this.db
+      .prepare(`SELECT ${PART_FIELDS} FROM video_parts WHERE source_group = ? AND video_id = ? ORDER BY part_index`)
+      .all(sourceGroup, videoId)
+      .map(row => ({ ...row } as unknown as VideoPartRow));
   }
 
-  getSummary(): WorkspaceSummary {
+  getSummary() {
     const countMap = (sql: string) =>
       new Map(
         (this.db.prepare(sql).all() as Array<{ status: string; cnt: number }>).map((r) => [r.status, Number(r.cnt)]),

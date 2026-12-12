@@ -32,48 +32,30 @@ export function splitTranscriptIntoChunks(rawText: string, options: ChunkOptions
     return [{ index: 1, total: 1, text: normalized }];
   }
 
-  const paraSep = /\n\s*\n/.test(normalized) ? /\n\s*\n+/ : /\n+/;
-  const paragraphs = splitByDelimiter(normalized, paraSep);
-  const units = paragraphs.flatMap((para) => splitOversized(para, maxChars));
-  const packed = packStrings(units, maxChars, "\n\n");
-
-  return packed.map((text, idx) => ({
-    index: idx + 1,
-    total: packed.length,
-    text,
-  }));
-}
-
-function splitOversized(text: string, maxChars: number): string[] {
-  if (text.length <= maxChars) return [text];
-
-  const sentences = packStrings(splitByDelimiter(text, /(?<=[。！？!?;；])\s*/), maxChars, "");
-  return sentences.flatMap((sentence) => {
-    if (sentence.length <= maxChars) return [sentence];
-    const clauses = packStrings(splitByDelimiter(sentence, /(?<=[，,、：:])\s*|\s+/), maxChars, "");
-    return clauses.flatMap((clause) => {
-      if (clause.length <= maxChars) return [clause];
-      const slices: string[] = [];
-      for (let i = 0; i < clause.length; i += maxChars) {
-        const piece = clause.slice(i, i + maxChars).trim();
-        if (piece) slices.push(piece);
+  const chunks: TextChunk[] = [];
+  let start = 0;
+  while (start < normalized.length) {
+    let end = Math.min(start + maxChars, normalized.length);
+    if (end < normalized.length) {
+      // Keep punctuation and internal whitespace verbatim, including foreign terms.
+      const window = normalized.slice(start, end);
+      for (const boundary of [/\n\s*\n/g, /\n/g, /[。！？!?;；]/g, /[，,、：:\s]/g]) {
+        let last = 0;
+        for (const match of window.matchAll(boundary)) last = match.index! + match[0].length;
+        if (last >= maxChars / 2) {
+          end = start + last;
+          break;
+        }
       }
-      return slices;
-    });
-  });
-}
-
-function packStrings(parts: readonly string[], maxChars: number, glue: string): string[] {
-  const packed: string[] = [];
-  for (const part of parts) {
-    const prev = packed.at(-1);
-    if (prev !== undefined && prev.length + glue.length + part.length <= maxChars) {
-      packed[packed.length - 1] = `${prev}${glue}${part}`;
-    } else {
-      packed.push(part);
+      if (/[\uDC00-\uDFFF]/.test(normalized[end])) end += end - start === 1 ? 1 : -1;
     }
+    const text = normalized.slice(start, end).trim();
+    if (text) chunks.push({ index: chunks.length + 1, total: 0, text });
+    start = end;
+    while (start < normalized.length && /\s/.test(normalized[start])) start++;
   }
-  return packed;
+  for (const chunk of chunks) chunk.total = chunks.length;
+  return chunks;
 }
 
 export function extractTailContext(
@@ -86,7 +68,7 @@ export function extractTailContext(
 
   const sentences = splitByDelimiter(normalized, /(?<=[。！？!?；;])\s*|\n+/);
   if (sentences.length <= 1) {
-    return normalized.slice(-maxChars).trim();
+    return safeTail(normalized, maxChars);
   }
 
   const selected: string[] = [];
@@ -100,7 +82,11 @@ export function extractTailContext(
   }
 
   const joined = selected.join(" ").trim();
-  return joined.length > maxChars ? joined.slice(-maxChars).trim() : joined;
+  return safeTail(joined, maxChars);
+}
+
+function safeTail(text: string, limit: number): string {
+  return text.slice(-limit).replace(/^[\uDC00-\uDFFF]/, "").trim();
 }
 
 function splitByDelimiter(text: string, pattern: RegExp): string[] {
