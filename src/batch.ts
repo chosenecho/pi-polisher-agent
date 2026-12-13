@@ -10,11 +10,13 @@ import { checkpoint, recoverPart } from "./recovery.js";
 import { wrapModelsWithRetry } from "./retry.js";
 import { POLISHER_SYSTEM_PROMPT, REVIEWER_SYSTEM_PROMPT } from "./prompts.js";
 import {
+  archiveDraft,
   buildVideoMarkdownRelPath,
   normalizeBodyText,
   parseSourceFileName,
   parseVideoMarkdown,
   renderVideoMarkdown,
+  sanitizeFileName,
   sha256Text,
   WorkspaceStore,
   writeFileAtomic,
@@ -37,6 +39,17 @@ interface DiscoveredPart extends ParsedSourceFile {
   sourceSha256: string;
 }
 
+function checkpointPath(dbPath: string, part: DiscoveredPart): string {
+  const id = sha256Text(JSON.stringify([part.sourceGroup, part.videoId, part.partIndex]));
+  return join(resolve(dbPath) + ".chunks", id + ".json");
+}
+
+function rejectedDraftName(part: DiscoveredPart, body: string): string {
+  const { sourceGroup, videoId, partIndex, sourceSha256 } = part;
+  const digest = sha256Text(JSON.stringify([sourceGroup, videoId, partIndex, sourceSha256, sha256Text(body)]));
+  return `${sanitizeFileName(sourceGroup, 24)}-${sanitizeFileName(videoId, 24)}-P${partIndex}-${digest}.txt`;
+}
+
 function printHelp(): void {
   stdout.write(`用法:
   npm run batch -- status [--db <path>]
@@ -55,9 +68,9 @@ function printHelp(): void {
   -m, --model <id>      模型 ID
   -t, --thinking <lvl>  思考强度
   --limit <n>           最多处理前 N 个待润色视频
-  --force               强制重跑已通过分 P
+  --force               每个待处理分 P 开始前删除旧分块断点，从头重跑
   --approved-only       仅将审校通过的分 P 写入 Markdown，失败稿另存 .data/rejected
-  --resume-chunks       中断后从连续通过审校的分块继续，--force 忽略旧进度
+  --resume-chunks       中断后从连续通过审校的分块继续，可与 --force 合用保存新进度
   --recover             保存断点，遇可恢复错误从通过处自动重启至多两次，每分 P 限四小时
   --dry-run             仅统计待处理视频与分 P
 `);
@@ -189,7 +202,10 @@ async function runBatch(args: BatchArgs, deps: BatchDependencies): Promise<numbe
           throw new Error(`扫描后已有正文已变化：${plan.videoId}`);
         }
         let errParts = 0;
-        const completedCheckpoints: string[] = [];
+        // A retry after an interrupted index update may only need to republish verified parts.
+        const completedCheckpoints = plan.allParts
+          .filter(part => !pending.has(part.partIndex))
+          .map(part => checkpointPath(args.dbPath, part));
 
         store.upsertVideoMetadata({
           sourceGroup: plan.sourceGroup,
@@ -209,10 +225,9 @@ async function runBatch(args: BatchArgs, deps: BatchDependencies): Promise<numbe
           };
           bodies.delete(part.partIndex);
           try {
-            const path = join(resolve(args.dbPath) + ".chunks", sha256Text(JSON.stringify([
-              plan.sourceGroup, plan.videoId, part.partIndex,
-            ])) + ".json");
+            const path = checkpointPath(args.dbPath, part);
             const key = configKey + part.sourceSha256;
+            if (args.force) await rm(path, { force: true });
             const signal = args.recover ? AbortSignal.timeout(4 * 3600000) : undefined;
             const generate = (progress?: PolishTextOptions["checkpoint"]) => (deps.polishText ?? polishText)(sourceText, {
               checkpoint: progress, signal,
@@ -226,12 +241,16 @@ async function runBatch(args: BatchArgs, deps: BatchDependencies): Promise<numbe
             const res = signal
               ? await recoverPart(path, key, signal, generate, info => {
                   stderr.write(`[恢复] ${plan.videoId} P${part.partIndex} 第 ${info.round} 次运行，复用 ${info.approved} 块。\n`);
-                }, args.force)
-              : await generate(args.resumeChunks ? await checkpoint(path, key, args.force) : undefined);
+                })
+              : await generate(args.resumeChunks ? await checkpoint(path, key) : undefined);
             const body = normalizeBodyText(res.polishedText);
             if (!body) throw new Error("润色结果为空");
             if (res.passed || !args.approvedOnly) bodies.set(part.partIndex, body);
-            else await writeFileAtomic(resolve(rootDir, ".data/rejected", part.sourceSha256 + ".txt"), body);
+            else {
+              const draft = resolve(rootDir, ".data/rejected", rejectedDraftName(part, body));
+              await archiveDraft(draft, body);
+              stderr.write(`[拒稿] ${draft}\n`);
+            }
             const doneChunks = res.chunks.filter((c) => c.passed).length;
             store.upsertPart({
               ...metadata,
@@ -244,7 +263,7 @@ async function runBatch(args: BatchArgs, deps: BatchDependencies): Promise<numbe
               error: res.passed ? null : `${res.chunks.length - doneChunks}/${res.chunks.length} 个分块未通过审校`,
             });
             if (!res.passed) errParts += 1;
-            else if (args.resumeChunks) completedCheckpoints.push(path);
+            else completedCheckpoints.push(path);
           } catch (err) {
             errParts += 1;
             store.upsertPart({
@@ -271,7 +290,13 @@ async function runBatch(args: BatchArgs, deps: BatchDependencies): Promise<numbe
         }
 
         const video = store.recomputeVideo(plan.sourceGroup, plan.videoId, { outputPath, outputChars, outputSha256 });
-        for (const path of completedCheckpoints) await rm(path, { force: true });
+        for (const path of completedCheckpoints) {
+          try {
+            await rm(path, { force: true });
+          } catch (error) {
+            stderr.write(`[警告] 已发布，但无法清理断点 ${path}：${error}\n`);
+          }
+        }
         const sec = ((Date.now() - t0) / 1000).toFixed(1);
         if (video.status === "completed") {
           passedVideos += 1;

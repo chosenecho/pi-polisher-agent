@@ -6,7 +6,130 @@ import { join } from "node:path";
 import { createModels, fauxProvider, fauxAssistantMessage, fauxText, contentText } from "@earendil-works/pi-ai";
 import fc from "fast-check";
 import { runBatchCli, type BatchDependencies } from "./batch.js";
-import { parseVideoMarkdown, sha256Text, WorkspaceStore } from "./store.js";
+import { archiveDraft, parseVideoMarkdown, sha256Text, WorkspaceStore } from "./store.js";
+
+async function batchFixture(t: test.TestContext) {
+  const rootDir = await mkdtemp(join(tmpdir(), "batch-files-"));
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+  const input = join(rootDir, "input"), db = join(rootDir, "state.db");
+  const source = async (group: string, id: string, text = "原文") => {
+    await mkdir(join(input, group), { recursive: true });
+    await writeFile(join(input, group, `Title [${id}].txt`), text);
+  };
+  const deps: BatchDependencies = {
+    rootDir,
+    resolveModelConfig: async () => ({
+      models: createModels(), model: fauxProvider({ provider: "faux" }).getModel(), thinkingLevel: "off",
+    }),
+  };
+  const run = (...flags: string[]) => runBatchCli(["run", "--input", input, "--db", db, ...flags], deps);
+  return { rootDir, source, deps, run, chunks: db + ".chunks" };
+}
+
+test("rejected drafts isolate groups, videos, parts, sources and versions", async t => {
+  const { rootDir, source, deps, run } = await batchFixture(t);
+  await source("a", "BV123_p1");
+  await source("a", "BV123_p2");
+  await source("a", "BV456");
+  await source("b", "BV123_p1");
+  const dir = join(rootDir, ".data/rejected");
+  await mkdir(dir, { recursive: true });
+  const legacy = join(dir, sha256Text("原文") + ".txt");
+  await writeFile(legacy, "历史稿");
+  let draft = "稿甲";
+  deps.polishText = async () => ({ polishedText: draft, passed: false, chunks: [], attempts: 1 });
+  const check = async (count: number) => {
+    assert.equal(await run("--approved-only", "--concurrency", "4"), 1);
+    assert.equal(await readFile(legacy, "utf8"), "历史稿");
+    assert.equal((await readdir(dir)).length, count + 1);
+  };
+  await check(4);
+  await check(4);
+  draft = "稿乙";
+  await check(8);
+  await source("a", "BV456", "修订");
+  await check(9);
+  const contents = await Promise.all((await readdir(dir)).map(f => readFile(join(dir, f), "utf8")));
+  assert.equal(contents.filter(s => s === "稿甲").length, 4);
+  assert.equal(contents.filter(s => s === "稿乙").length, 5);
+});
+
+test("simultaneous identical atomic writes leave one complete file", async t => {
+  const { rootDir } = await batchFixture(t);
+  const path = join(rootDir, "draft.txt");
+  await Promise.all(Array.from({ length: 16 }, () => archiveDraft(path, "完整稿")));
+  await assert.rejects(archiveDraft(path, "不同内容"), /存档内容冲突/);
+  assert.deepEqual(await readdir(rootDir), ["draft.txt"]);
+  assert.equal(await readFile(path, "utf8"), "完整稿");
+});
+
+test("force without resume invalidates old progress even if generation fails", async t => {
+  const { source, deps, run, chunks } = await batchFixture(t);
+  await source("a", "BV123");
+  let calls = 0;
+  deps.polishText = async (_, opts) => {
+    calls++;
+    if (opts.checkpoint) await opts.checkpoint.save([]);
+    throw Error("interrupted");
+  };
+  assert.equal(await run("--resume-chunks"), 1);
+  assert.equal((await readdir(chunks)).length, 1);
+  assert.equal(await run("--force"), 1);
+  assert.equal(calls, 2);
+  assert.deepEqual(await readdir(chunks), []);
+});
+
+test("failed forced cleanup blocks generation, post-publication cleanup only warns", async t => {
+  const { source, deps, run, chunks } = await batchFixture(t);
+  await source("a", "BV123");
+  const path = join(chunks, sha256Text(JSON.stringify(["a", "BV123", 1])) + ".json");
+  await mkdir(path, { recursive: true });
+  let calls = 0;
+  deps.polishText = async () => {
+    calls++;
+    return { polishedText: "稿", passed: true, chunks: [], attempts: 1 };
+  };
+  assert.equal(await run("--force"), 1);
+  assert.equal(calls, 0);
+  assert.equal(await run(), 0);
+  assert.equal(calls, 1);
+  assert.deepEqual(await readdir(path), []);
+});
+
+test("failed video index update preserves checkpoints until publication succeeds", async t => {
+  const { source, deps, run, chunks } = await batchFixture(t);
+  await source("a", "BV123");
+  deps.polishText = async (_, opts) => {
+    await opts.checkpoint?.save([]);
+    return { polishedText: "稿", passed: true, chunks: [], attempts: 1 };
+  };
+  const update = t.mock.method(WorkspaceStore.prototype, "recomputeVideo", () => { throw Error("index failed"); });
+  assert.equal(await run("--resume-chunks"), 1);
+  assert.equal((await readdir(chunks)).length, 1);
+  update.mock.restore();
+  assert.equal(await run(), 0);
+  assert.deepEqual(await readdir(chunks), []);
+});
+
+test("plain rerun clears only published checkpoints after Markdown succeeds", async t => {
+  const { source, deps, run, chunks } = await batchFixture(t);
+  await source("a", "BV123");
+  await source("a", "BV456");
+  deps.polishText = async (_, opts) => {
+    if (opts.checkpoint) await opts.checkpoint.save([]);
+    return { polishedText: "稿", passed: !opts.checkpoint, chunks: [], attempts: 1 };
+  };
+  assert.equal(await run("--approved-only", "--resume-chunks"), 1);
+  assert.equal((await readdir(chunks)).length, 2);
+  deps.writeFile = async () => { throw Error("interrupted"); };
+  assert.equal(await run("--video-id", "BV123"), 1);
+  assert.equal((await readdir(chunks)).length, 2);
+  delete deps.writeFile;
+  assert.equal(await run("--video-id", "BV123"), 0);
+  assert.equal((await readdir(chunks)).length, 1);
+  assert.equal(await run(), 0);
+  assert.deepEqual(await readdir(chunks), []);
+});
 
 test("a failed long part resumes at the first missing chunk with approved context",async t=>{
   const rootDir=await mkdtemp(join(tmpdir(),"chunk-resume-"));
@@ -147,7 +270,9 @@ test("batch recovers from interrupted file replacement, corruption and rejected 
   assert.equal(await readFile(output,"utf8"),good);
   await writeFile(source(1),"拒绝");
   assert.equal(await run("--approved-only"),1);
-  assert.equal(await readFile(join(rootDir,".data/rejected",sha256Text("拒绝")+".txt"),"utf8"),"稿拒绝");
+  const [draft] = await readdir(join(rootDir, ".data/rejected"));
+  assert.match(draft, /^one-BV123-P1-[a-f0-9]{64}\.txt$/);
+  assert.equal(await readFile(join(rootDir,".data/rejected",draft),"utf8"),"稿拒绝");
   assert.deepEqual(parseVideoMarkdown(await readFile(output,"utf8")).parts.map(p=>p.body),["稿乙"]);
   const store=new WorkspaceStore(db);
   try { assert.equal(store.getVideo("one","BV123")?.status,"partial"); }

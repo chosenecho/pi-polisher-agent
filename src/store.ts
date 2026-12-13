@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { mkdir, rename, writeFile } from "node:fs/promises";
-import { basename, dirname, extname } from "node:path";
+import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const BILI_PART_RE = /^(BV[0-9A-Za-z]+)_p(\d+)$/;
@@ -240,9 +240,31 @@ export function parseVideoMarkdown(markdown: string): { title: string; parts: Ma
 
 export async function writeFileAtomic(filePath: string, content: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(tmpPath, content, "utf-8");
-  await rename(tmpPath, filePath);
+  const tmpPath = join(dirname(filePath), `.${randomUUID()}.tmp`);
+  try {
+    await writeFile(tmpPath, content, "utf-8");
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await rm(tmpPath, { force: true });
+    throw error;
+  }
+}
+
+export async function archiveDraft(filePath: string, content: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = join(dirname(filePath), `.${randomUUID()}.tmp`);
+  try {
+    await writeFile(tmpPath, content, "utf-8");
+    // Publish a complete immutable draft without replacing a concurrent writer's file.
+    try {
+      await link(tmpPath, filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (await readFile(filePath, "utf8") !== content) throw new Error(`拒稿存档内容冲突：${filePath}`);
+    }
+  } finally {
+    await rm(tmpPath, { force: true });
+  }
 }
 
 // Alias SQLite columns at the query boundary. Keep the stored schema unchanged.

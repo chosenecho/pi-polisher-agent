@@ -1,13 +1,12 @@
 import { existsSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { sha256Text, writeFileAtomic } from "./store.js";
 import { isTransientErrorMessage } from "./retry.js";
 import type { ChunkPolishResult, PolishResult, PolishTextOptions } from "./workflow.js";
 
-export async function checkpoint(path: string, key: string, force: boolean) {
+export async function checkpoint(path: string, key: string) {
   let prefix: ChunkPolishResult[] = [];
-  if (force) await rm(path, { force: true });
-  else if (existsSync(path)) {
+  if (existsSync(path)) {
     const raw = await readFile(path, "utf8");
     try {
       const saved = JSON.parse(raw);
@@ -32,11 +31,10 @@ export async function recoverPart(
   path: string, key: string, signal: AbortSignal,
   generate: (progress: Resume, round: number) => Promise<PolishResult>,
   onRestart: (info: { round: number; approved: number }) => void,
-  force = false,
 ) {
   for (let round = 1; ; round++) {
     signal.throwIfAborted();
-    const progress = await checkpoint(path, key, force && round === 1);
+    const progress = await checkpoint(path, key);
     signal.throwIfAborted();
     if (round > 1) onRestart({ round, approved: progress.prefix.length });
     try {

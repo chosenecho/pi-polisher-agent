@@ -70,6 +70,10 @@ npm run typecheck && npm test && npm run build
 
 Batch recovery verifies both the source hash and the actual Markdown body against each checkpoint. The default mode still writes a rejected final draft and records failure. In approved-only mode, a video with no accepted parts has no new output. An older file can remain on disk. Only publish videos with completed status and a matching file hash. Use a fresh working directory when comparing models or prompt versions.
 
-With `--resume-chunks`, interrupted work stays in `<database>.chunks/` until successful publication. These private JSON files contain transcript material. The runner checks the source, model, system prompts, chunk size, thinking level, attempts and digest before reusing a continuous prefix. It replays no content past the first rejected chunk. Use `--force` to ignore saved work. The SQLite schema stays unchanged.
+With `--approved-only`, rejected drafts are saved as `.data/rejected/<group>-<video>-P<part>-<digest>.txt`. The readable labels may be shortened. The digest covers the full group, video ID, part number, source hash and draft hash. Identical reruns reuse the same file. Earlier source-only archives remain untouched. Atomic draft publication requires a filesystem that supports hard links.
+
+With `--resume-chunks`, interrupted work stays in `<database>.chunks/` until successful publication. These private JSON files contain transcript material. The runner checks the source, model, system prompts, chunk size, thinking level, attempts and digest before reusing a continuous prefix. It replays no content past the first rejected chunk.
+
+`--force` deletes each selected part's old checkpoint before processing it, even without `--resume-chunks`. Combine it with `--resume-chunks` or `--recover` to save fresh progress. Once Markdown and the video index are published, the runner clears checkpoints for approved parts even on a plain rerun. The SQLite schema stays unchanged.
 
 See the [evaluation guide](evaluation/README.md) for optional offline comparisons against Git history. The historical AgentLoop dependency is used only for baseline comparisons. See the [regression inventory](evaluation/REGRESSIONS.md) for coverage and limitations.
