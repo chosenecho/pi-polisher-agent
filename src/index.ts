@@ -2,97 +2,23 @@ import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { stdin as input, stdout as output, stderr } from "node:process";
 import { pathToFileURL } from "node:url";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { parseThinkingLevel, resolveModelConfig } from "./models.js";
+import { parseSingleArgs } from "./args.js";
+import { resolveModelConfig } from "./models.js";
 import { wrapModelsWithRetry } from "./retry.js";
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_MAX_ATTEMPTS,
-  parseChunkSize,
-  parseMaxAttempts,
   polishText,
   type PolishLoopEvent,
 } from "./workflow.js";
-
-interface CliArgs {
-  text?: string;
-  file?: string;
-  output?: string;
-  provider?: string;
-  model?: string;
-  thinking?: ThinkingLevel;
-  maxAttempts: number;
-  chunkSize: number;
-  help: boolean;
-}
 
 export interface CliDependencies {
   resolveModelConfig?: typeof resolveModelConfig;
   polishText?: typeof polishText;
 }
 
-function requireValue(argv: string[], index: number, flag: string): string {
-  const value = argv[index];
-  if (!value) throw new Error(`选项 ${flag} 缺少参数值。`);
-  return value;
-}
-
-function parseArgs(argv: string[]): CliArgs {
-  const result: CliArgs = {
-    maxAttempts: DEFAULT_MAX_ATTEMPTS,
-    chunkSize: DEFAULT_CHUNK_SIZE,
-    help: false,
-  };
-  const positional: string[] = [];
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    switch (arg) {
-      case "-h":
-      case "--help":
-        result.help = true;
-        break;
-      case "-f":
-      case "--file":
-        result.file = requireValue(argv, ++i, arg);
-        break;
-      case "-o":
-      case "--output":
-        result.output = requireValue(argv, ++i, arg);
-        break;
-      case "-p":
-      case "--provider":
-        result.provider = requireValue(argv, ++i, arg);
-        break;
-      case "-m":
-      case "--model":
-        result.model = requireValue(argv, ++i, arg);
-        break;
-      case "-t":
-      case "--thinking":
-        result.thinking = parseThinkingLevel(requireValue(argv, ++i, arg));
-        break;
-      case "--max-attempts":
-        result.maxAttempts = parseMaxAttempts(requireValue(argv, ++i, arg));
-        break;
-      case "--chunk-size":
-        result.chunkSize = parseChunkSize(requireValue(argv, ++i, arg));
-        break;
-      default:
-        if (arg.startsWith("-")) throw new Error(`未知选项：${arg}`);
-        positional.push(arg);
-        break;
-    }
-  }
-
-  if (positional.length > 0) {
-    result.text = positional.join(" ");
-  }
-  return result;
-}
-
 function printHelp(): void {
-  console.log(`Pi ASR 转录稿润色 Agent（双角色 AgentLoop）
+  console.log(`Pi ASR 转录稿润色 Agent（润色与审校）
 
 用法：
   npm run polish -- "嗯就是说，延迟从两百毫秒降到了一百毫秒。"
@@ -103,6 +29,7 @@ function printHelp(): void {
   -f, --file <path>          读取待润色 ASR 转录稿文件
   -o, --output <path>        将润色结果写入指定文件
       --chunk-size <chars>   长文语义分块大小（默认 ${DEFAULT_CHUNK_SIZE}，0 表示关闭分块）
+      --faithful            使用侧重人物归属、术语和改口证据的提示词
       --max-attempts <n>     单块最大润色轮次（默认 ${DEFAULT_MAX_ATTEMPTS}）
   -p, --provider <id>        指定 Pi Provider
   -m, --model <id>           指定模型 ID
@@ -141,7 +68,7 @@ async function readStdinAll(): Promise<string> {
 
 export async function runCli(argv: string[], deps: CliDependencies = {}): Promise<number> {
   try {
-    const args = parseArgs(argv);
+    const args = parseSingleArgs(argv);
     if (args.help) {
       printHelp();
       return 0;
@@ -177,6 +104,7 @@ export async function runCli(argv: string[], deps: CliDependencies = {}): Promis
       thinkingLevel: resolved.thinkingLevel,
       chunkSize: args.chunkSize,
       maxAttempts: args.maxAttempts,
+      ...args.profile,
       onLoopEvent: createLoopLogger,
     });
 

@@ -1,23 +1,26 @@
 {
   "name": "pi-polisher-agent",
   "version": "1.0.0",
-  "description": "基于 Pi (@earendil-works/pi-agent-core & @earendil-works/pi-ai) 搭建的 ASR 转录稿书面化高保真润色双 AgentLoop 工作流",
+  "description": "基于 Pi AI 的 ASR 转录稿润色与审校工作流",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
     "polish": "tsx src/index.ts",
     "batch": "tsx src/batch.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p evaluation",
     "build": "tsc",
-    "test": "tsx --test src/workflow.test.ts src/store.test.ts"
+    "test": "tsx --test src/*.test.ts evaluation/*.test.ts",
+    "replay": "tsx evaluation/replay.ts",
+    "history": "tsx evaluation/history.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "^1.6.0",
     "@earendil-works/pi-ai": "^1.6.0",
     "dotenv": "^17.3.1"
   },
   "devDependencies": {
+    "@earendil-works/pi-agent-core": "^1.6.0",
     "@types/node": "^25.5.0",
+    "fast-check": "^4.11.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3"
   }

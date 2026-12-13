@@ -1,109 +1,53 @@
 import { config as loadDotenv } from "dotenv";
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { stderr, stdout } from "node:process";
 import { pathToFileURL } from "node:url";
-import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { parseThinkingLevel, resolveModelConfig } from "./models.js";
+import { parseBatchArgs } from "./args.js";
+import { resolveModelConfig } from "./models.js";
+import { checkpoint, recoverPart } from "./recovery.js";
 import { wrapModelsWithRetry } from "./retry.js";
+import { POLISHER_SYSTEM_PROMPT, REVIEWER_SYSTEM_PROMPT } from "./prompts.js";
 import {
+  archiveDraft,
   buildVideoMarkdownRelPath,
   normalizeBodyText,
   parseSourceFileName,
   parseVideoMarkdown,
   renderVideoMarkdown,
+  sanitizeFileName,
   sha256Text,
   WorkspaceStore,
   writeFileAtomic,
   type MarkdownPart,
   type VideoPartRow,
+  type ParsedSourceFile,
 } from "./store.js";
 import {
   DEFAULT_CHUNK_SIZE,
   DEFAULT_MAX_ATTEMPTS,
-  parseChunkSize,
-  parseMaxAttempts,
   polishText,
+  type PolishTextOptions,
 } from "./workflow.js";
 
-interface BatchArgs {
-  command: "run" | "status";
-  dbPath: string;
-  inputDir?: string;
-  groups: string[];
-  concurrency: number;
-  maxAttempts: number;
-  chunkSize: number;
-  provider?: string;
-  model?: string;
-  thinking?: ThinkingLevel;
-  limit?: number;
-  videoId?: string;
-  force: boolean;
-  dryRun: boolean;
-  help: boolean;
-}
+type BatchArgs = ReturnType<typeof parseBatchArgs>;
 
-interface DiscoveredPart {
+interface DiscoveredPart extends ParsedSourceFile {
   sourceGroup: string;
-  videoId: string;
-  partIndex: number;
-  sourceVideoId: string;
-  partTitle: string | null;
-  videoTitle: string;
-  publishDate: string | null;
   sourceFile: string;
-  sourceText: string;
   sourceSha256: string;
 }
 
-function nextArg(argv: string[], i: number, flag: string): string {
-  const val = argv[i];
-  if (!val) throw new Error(`选项 ${flag} 缺少参数值。`);
-  return val;
+function checkpointPath(dbPath: string, part: DiscoveredPart): string {
+  const id = sha256Text(JSON.stringify([part.sourceGroup, part.videoId, part.partIndex]));
+  return join(resolve(dbPath) + ".chunks", id + ".json");
 }
 
-function parsePositiveInt(raw: string, flag: string): number {
-  const n = Number(raw.trim());
-  if (!Number.isInteger(n) || n < 1) throw new Error(`无效的 ${flag} "${raw}"，必须为正整数。`);
-  return n;
-}
-
-function parseArgs(argv: string[]): BatchArgs {
-  const command = argv[0] === "status" ? "status" : "run";
-  const start = argv[0] === "run" || argv[0] === "status" ? 1 : 0;
-  const args: BatchArgs = {
-    command,
-    dbPath: ".data/state.db",
-    groups: [],
-    concurrency: 4,
-    maxAttempts: DEFAULT_MAX_ATTEMPTS,
-    chunkSize: DEFAULT_CHUNK_SIZE,
-    force: false,
-    dryRun: false,
-    help: false,
-  };
-
-  for (let i = start; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "-h" || a === "--help") args.help = true;
-    else if (a === "--db") args.dbPath = nextArg(argv, ++i, a);
-    else if (a === "--input") args.inputDir = nextArg(argv, ++i, a);
-    else if (a === "--group") args.groups.push(nextArg(argv, ++i, a));
-    else if (a === "--concurrency") args.concurrency = parsePositiveInt(nextArg(argv, ++i, a), a);
-    else if (a === "--max-attempts") args.maxAttempts = parseMaxAttempts(nextArg(argv, ++i, a));
-    else if (a === "--chunk-size") args.chunkSize = parseChunkSize(nextArg(argv, ++i, a));
-    else if (a === "-p" || a === "--provider") args.provider = nextArg(argv, ++i, a);
-    else if (a === "-m" || a === "--model") args.model = nextArg(argv, ++i, a);
-    else if (a === "-t" || a === "--thinking") args.thinking = parseThinkingLevel(nextArg(argv, ++i, a));
-    else if (a === "--limit") args.limit = parsePositiveInt(nextArg(argv, ++i, a), a);
-    else if (a === "--video-id") args.videoId = nextArg(argv, ++i, a);
-    else if (a === "--force") args.force = true;
-    else if (a === "--dry-run") args.dryRun = true;
-    else throw new Error(`未知参数: ${a}`);
-  }
-  return args;
+function rejectedDraftName(part: DiscoveredPart, body: string): string {
+  const { sourceGroup, videoId, partIndex, sourceSha256 } = part;
+  const digest = sha256Text(JSON.stringify([sourceGroup, videoId, partIndex, sourceSha256, sha256Text(body)]));
+  return `${sanitizeFileName(sourceGroup, 24)}-${sanitizeFileName(videoId, 24)}-P${partIndex}-${digest}.txt`;
 }
 
 function printHelp(): void {
@@ -118,12 +62,16 @@ function printHelp(): void {
   --video-id <id>       仅处理指定视频 ID
   --concurrency <n>     视频级并发数（默认 4）
   --chunk-size <n>      分块字数上限（默认 ${DEFAULT_CHUNK_SIZE}）
+  --faithful            使用侧重人物归属、术语和改口证据的提示词
   --max-attempts <n>    每块最大润色审校轮次（默认 ${DEFAULT_MAX_ATTEMPTS}）
   -p, --provider <id>   模型 provider
   -m, --model <id>      模型 ID
   -t, --thinking <lvl>  思考强度
   --limit <n>           最多处理前 N 个待润色视频
-  --force               强制重跑已通过分 P
+  --force               每个待处理分 P 开始前删除旧分块断点，从头重跑
+  --approved-only       仅将审校通过的分 P 写入 Markdown，失败稿另存 .data/rejected
+  --resume-chunks       中断后从连续通过审校的分块继续，可与 --force 合用保存新进度
+  --recover             保存断点，遇可恢复错误从通过处自动重启至多两次，每分 P 限四小时
   --dry-run             仅统计待处理视频与分 P
 `);
 }
@@ -134,7 +82,7 @@ async function discoverVideos(inputDir: string, groups: string[], videoFilter?: 
     : (await readdir(inputDir, { withFileTypes: true })).filter((d) => d.isDirectory()).map((d) => d.name).sort();
 
   const byVideo = new Map<string, DiscoveredPart[]>();
-  for (const group of dirs) {
+  for (const group of new Set(dirs)) {
     const groupDir = join(inputDir, group);
     if (!existsSync(groupDir)) continue;
     const files = (await readdir(groupDir)).filter((f) => f.toLowerCase().endsWith(".txt")).sort();
@@ -145,18 +93,8 @@ async function discoverVideos(inputDir: string, groups: string[], videoFilter?: 
       if (!sourceText) continue;
       const key = `${group}::${parsed.videoId}`;
       const list = byVideo.get(key) ?? [];
-      list.push({
-        sourceGroup: group,
-        videoId: parsed.videoId,
-        partIndex: parsed.partIndex,
-        sourceVideoId: parsed.sourceVideoId,
-        partTitle: parsed.partTitle,
-        videoTitle: parsed.videoTitle,
-        publishDate: parsed.publishDate,
-        sourceFile: file,
-        sourceText,
-        sourceSha256: sha256Text(sourceText),
-      });
+      if (list.some(p => p.partIndex === parsed.partIndex)) throw new Error(`重复分 P：${key} P${parsed.partIndex}`);
+      list.push({ ...parsed, sourceGroup: group, sourceFile: file, sourceSha256: sha256Text(sourceText) });
       byVideo.set(key, list);
     }
   }
@@ -164,19 +102,37 @@ async function discoverVideos(inputDir: string, groups: string[], videoFilter?: 
   return byVideo;
 }
 
-function needsPolish(part: DiscoveredPart, existing: VideoPartRow | undefined, hasBody: boolean, force: boolean): boolean {
-  if (force || !existing || existing.status !== "completed" || existing.sourceSha256 !== part.sourceSha256) return true;
-  return !hasBody;
+async function verifiedBodies(path: string | null | undefined, parts: VideoPartRow[]) {
+  const bodies = new Map<number, string>();
+  if (!path || !existsSync(path)) return bodies;
+  const md = await readFile(path, "utf8");
+  const hashes = new Map(parts.map(p => [p.partIndex, p.outputSha256]));
+  try {
+    for (const { partIndex, body } of parseVideoMarkdown(md).parts) {
+      if (body && sha256Text(body) === hashes.get(partIndex)) bodies.set(partIndex, body);
+    }
+  } catch {
+    // Invalid Markdown must never satisfy a checkpoint.
+  }
+  return bodies;
 }
 
-async function runBatch(args: BatchArgs): Promise<number> {
+export interface BatchDependencies {
+  rootDir?: string;
+  resolveModelConfig?: typeof resolveModelConfig;
+  polishText?: typeof polishText;
+  writeFile?: typeof writeFileAtomic;
+}
+
+async function runBatch(args: BatchArgs, deps: BatchDependencies): Promise<number> {
   if (!args.inputDir) throw new Error("请通过 --input 指定 ASR 转录目录。");
   loadDotenv({ quiet: true });
 
-  const rootDir = resolve(".");
+  const rootDir = resolve(deps.rootDir ?? ".");
+  const inputDir = resolve(args.inputDir);
   const store = new WorkspaceStore(resolve(args.dbPath));
   try {
-    const discovered = await discoverVideos(resolve(args.inputDir), args.groups, args.videoId);
+    const discovered = await discoverVideos(inputDir, args.groups, args.videoId);
     const plans: Array<{
       sourceGroup: string;
       videoId: string;
@@ -184,31 +140,20 @@ async function runBatch(args: BatchArgs): Promise<number> {
       publishDate: string | null;
       allParts: DiscoveredPart[];
       pendingParts: DiscoveredPart[];
-      existingBodies: Map<number, string>;
+      existingPath?: string;
     }> = [];
 
     for (const parts of discovered.values()) {
       const { sourceGroup, videoId } = parts[0];
       const existingVideo = store.getVideo(sourceGroup, videoId);
-      const existingParts = new Map(store.getVideoParts(sourceGroup, videoId).map((p) => [p.partIndex, p]));
-      const existingBodies = new Map<number, string>();
-
-      if (existingVideo?.outputPath) {
-        const mdAbs = resolve(rootDir, existingVideo.outputPath);
-        if (existsSync(mdAbs)) {
-          try {
-            const parsed = parseVideoMarkdown(await readFile(mdAbs, "utf-8"));
-            for (const p of parsed.parts) if (p.body) existingBodies.set(p.partIndex, p.body);
-          } catch {
-            // Re-render cleanly if existing markdown is corrupted.
-          }
-        }
-      }
-
-      const pendingParts = parts.filter((p) =>
-        needsPolish(p, existingParts.get(p.partIndex), existingBodies.has(p.partIndex), args.force),
-      );
-      if (pendingParts.length === 0 && existingVideo?.status === "completed") continue;
+      const stored = store.getVideoParts(sourceGroup, videoId);
+      const existingPath = existingVideo?.outputPath ? resolve(rootDir, existingVideo.outputPath) : undefined;
+      const bodies = await verifiedBodies(existingPath, stored);
+      const pendingParts = parts.filter(p => {
+        const old = stored.find(row => row.partIndex === p.partIndex);
+        return args.force || old?.status !== "completed" || old.sourceSha256 !== p.sourceSha256 || !bodies.has(p.partIndex);
+      });
+      if (!pendingParts.length && existingVideo?.status === "completed") continue;
 
       plans.push({
         sourceGroup,
@@ -217,7 +162,7 @@ async function runBatch(args: BatchArgs): Promise<number> {
         publishDate: existingVideo?.publishDate || parts.find((p) => p.publishDate)?.publishDate || null,
         allParts: parts,
         pendingParts,
-        existingBodies,
+        existingPath,
       });
     }
 
@@ -226,7 +171,7 @@ async function runBatch(args: BatchArgs): Promise<number> {
     stderr.write(`[扫描] 发现视频 ${discovered.size} 条，待处理 ${targets.length} 条（${totalPending} 个分 P）。\n`);
     if (args.dryRun || targets.length === 0) return 0;
 
-    const resolved = await resolveModelConfig({
+    const resolved = await (deps.resolveModelConfig ?? resolveModelConfig)({
       provider: args.provider,
       modelId: args.model,
       thinkingLevel: args.thinking,
@@ -234,6 +179,11 @@ async function runBatch(args: BatchArgs): Promise<number> {
     const retryStats = { retries: 0, totalCalls: 0 };
     const models = wrapModelsWithRetry(resolved.models, { stats: retryStats });
     const fullModelId = `${resolved.model.provider}/${resolved.model.id}`;
+    const configKey = sha256Text(JSON.stringify([
+      "v5", fullModelId, resolved.model.baseUrl, resolved.model.maxTokens, resolved.model.reasoning, resolved.thinkingLevel,
+      args.chunkSize, args.maxAttempts, args.profile?.polisherPrompt ?? POLISHER_SYSTEM_PROMPT,
+      args.profile?.reviewerPrompt ?? REVIEWER_SYSTEM_PROMPT,
+    ]));
 
     let nextIdx = 0;
     let passedVideos = 0;
@@ -246,8 +196,16 @@ async function runBatch(args: BatchArgs): Promise<number> {
         const plan = targets[idx];
         const t0 = Date.now();
         const isMulti = plan.allParts.length > 1 || plan.allParts[0].partIndex > 1;
-        const bodies = new Map(plan.existingBodies);
+        const bodies = await verifiedBodies(plan.existingPath, store.getVideoParts(plan.sourceGroup, plan.videoId));
+        const pending = new Set(plan.pendingParts.map(p => p.partIndex));
+        if (plan.allParts.some(p => !pending.has(p.partIndex) && !bodies.has(p.partIndex))) {
+          throw new Error(`扫描后已有正文已变化：${plan.videoId}`);
+        }
         let errParts = 0;
+        // A retry after an interrupted index update may only need to republish verified parts.
+        const completedCheckpoints = plan.allParts
+          .filter(part => !pending.has(part.partIndex))
+          .map(part => checkpointPath(args.dbPath, part));
 
         store.upsertVideoMetadata({
           sourceGroup: plan.sourceGroup,
@@ -257,29 +215,46 @@ async function runBatch(args: BatchArgs): Promise<number> {
         });
 
         for (const part of plan.pendingParts) {
+          const sourceText = normalizeBodyText(await readFile(join(inputDir, plan.sourceGroup, part.sourceFile), "utf8"));
+          if (sha256Text(sourceText) !== part.sourceSha256) throw new Error(`扫描后原文已变化：${part.sourceFile}`);
+          const metadata = {
+            sourceGroup: plan.sourceGroup, videoId: plan.videoId, partIndex: part.partIndex,
+            sourceVideoId: part.sourceVideoId, partTitle: isMulti ? part.partTitle : null,
+            sourceFile: part.sourceFile, sourceSha256: part.sourceSha256, inputChars: sourceText.length,
+            modelId: fullModelId, chunkSize: args.chunkSize,
+          };
+          bodies.delete(part.partIndex);
           try {
-            const res = await polishText(part.sourceText, {
+            const path = checkpointPath(args.dbPath, part);
+            const key = configKey + part.sourceSha256;
+            if (args.force) await rm(path, { force: true });
+            const signal = args.recover ? AbortSignal.timeout(4 * 3600000) : undefined;
+            const generate = (progress?: PolishTextOptions["checkpoint"]) => (deps.polishText ?? polishText)(sourceText, {
+              checkpoint: progress, signal,
               models,
               model: resolved.model,
               thinkingLevel: resolved.thinkingLevel,
               chunkSize: args.chunkSize,
               maxAttempts: args.maxAttempts,
+              ...args.profile,
             });
+            const res = signal
+              ? await recoverPart(path, key, signal, generate, info => {
+                  stderr.write(`[恢复] ${plan.videoId} P${part.partIndex} 第 ${info.round} 次运行，复用 ${info.approved} 块。\n`);
+                })
+              : await generate(args.resumeChunks ? await checkpoint(path, key) : undefined);
             const body = normalizeBodyText(res.polishedText);
-            if (body) bodies.set(part.partIndex, body);
+            if (!body) throw new Error("润色结果为空");
+            if (res.passed || !args.approvedOnly) bodies.set(part.partIndex, body);
+            else {
+              const draft = resolve(rootDir, ".data/rejected", rejectedDraftName(part, body));
+              await archiveDraft(draft, body);
+              stderr.write(`[拒稿] ${draft}\n`);
+            }
             const doneChunks = res.chunks.filter((c) => c.passed).length;
             store.upsertPart({
-              sourceGroup: plan.sourceGroup,
-              videoId: plan.videoId,
-              partIndex: part.partIndex,
-              sourceVideoId: part.sourceVideoId,
-              partTitle: isMulti ? part.partTitle : null,
-              sourceFile: part.sourceFile,
-              sourceSha256: part.sourceSha256,
-              inputChars: part.sourceText.length,
+              ...metadata,
               status: res.passed ? "completed" : "failed",
-              modelId: fullModelId,
-              chunkSize: args.chunkSize,
               totalChunks: res.chunks.length,
               completedChunks: doneChunks,
               attempts: res.attempts,
@@ -288,20 +263,12 @@ async function runBatch(args: BatchArgs): Promise<number> {
               error: res.passed ? null : `${res.chunks.length - doneChunks}/${res.chunks.length} 个分块未通过审校`,
             });
             if (!res.passed) errParts += 1;
+            else completedCheckpoints.push(path);
           } catch (err) {
             errParts += 1;
             store.upsertPart({
-              sourceGroup: plan.sourceGroup,
-              videoId: plan.videoId,
-              partIndex: part.partIndex,
-              sourceVideoId: part.sourceVideoId,
-              partTitle: isMulti ? part.partTitle : null,
-              sourceFile: part.sourceFile,
-              sourceSha256: part.sourceSha256,
-              inputChars: part.sourceText.length,
+              ...metadata,
               status: "failed",
-              modelId: fullModelId,
-              chunkSize: args.chunkSize,
               error: err instanceof Error ? err.message : String(err),
             });
           }
@@ -317,12 +284,19 @@ async function runBatch(args: BatchArgs): Promise<number> {
         if (mdParts.length > 0) {
           outputPath = buildVideoMarkdownRelPath(plan.sourceGroup, plan.videoId, plan.title, plan.publishDate);
           const rendered = renderVideoMarkdown(plan.title, mdParts);
-          await writeFileAtomic(resolve(rootDir, outputPath), rendered);
+          await (deps.writeFile ?? writeFileAtomic)(resolve(rootDir, outputPath), rendered);
           outputChars = rendered.trim().length;
           outputSha256 = sha256Text(rendered);
         }
 
         const video = store.recomputeVideo(plan.sourceGroup, plan.videoId, { outputPath, outputChars, outputSha256 });
+        for (const path of completedCheckpoints) {
+          try {
+            await rm(path, { force: true });
+          } catch (error) {
+            stderr.write(`[警告] 已发布，但无法清理断点 ${path}：${error}\n`);
+          }
+        }
         const sec = ((Date.now() - t0) / 1000).toFixed(1);
         if (video.status === "completed") {
           passedVideos += 1;
@@ -334,7 +308,8 @@ async function runBatch(args: BatchArgs): Promise<number> {
       }
     }
 
-    await Promise.all(Array.from({ length: Math.min(args.concurrency, targets.length) }, () => worker()));
+    const workers = await Promise.allSettled(Array.from({ length: Math.min(args.concurrency, targets.length) }, () => worker()));
+    for (const w of workers) if (w.status === "rejected") throw w.reason;
     stderr.write(`[汇总] 完成 ${passedVideos}/${targets.length}，未全过 ${failedVideos}，瞬时重试 ${retryStats.retries} 次。\n`);
     return failedVideos === 0 ? 0 : 1;
   } finally {
@@ -342,9 +317,9 @@ async function runBatch(args: BatchArgs): Promise<number> {
   }
 }
 
-export async function runBatchCli(argv: string[]): Promise<number> {
+export async function runBatchCli(argv: string[], deps: BatchDependencies = {}): Promise<number> {
   try {
-    const args = parseArgs(argv);
+    const args = parseBatchArgs(argv);
     if (args.help) {
       printHelp();
       return 0;
@@ -358,7 +333,7 @@ export async function runBatchCli(argv: string[]): Promise<number> {
         store.close();
       }
     }
-    return await runBatch(args);
+    return await runBatch(args, deps);
   } catch (err) {
     stderr.write(`错误：${err instanceof Error ? err.message : String(err)}\n`);
     return 1;

@@ -12,8 +12,12 @@ export interface ChunkPromptMeta {
   previousReview?: ReviewResult;
 }
 
+function escapeMaterial(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
 function dataBlock(tag: string, value: string): string {
-  return `<${tag}>\n${value}\n</${tag}>`;
+  return `<${tag}>\n${escapeMaterial(value)}\n</${tag}>`;
 }
 
 function isMultiChunk({ chunkIndex, chunkCount }: ChunkPromptMeta): boolean {
@@ -95,14 +99,14 @@ export function buildRevisionUserPrompt(
   const lines: string[] = [
     `评审员未通过你第 ${attempt} 轮的润色稿，请对照原始 ASR 转录文本进行定点修订：`,
     "",
-    `审校结论：${review.summary}`,
+    `审校结论：${escapeMaterial(review.summary)}`,
   ];
 
   if (review.issues.length > 0) {
-    lines.push("", "存在问题：", ...review.issues.map((issue) => `- ${issue}`));
+    lines.push("", "存在问题：", ...review.issues.map((issue) => `- ${escapeMaterial(issue)}`));
   }
   if (review.suggestions.length > 0) {
-    lines.push("", "修改建议：", ...review.suggestions.map((suggestion) => `- ${suggestion}`));
+    lines.push("", "修改建议：", ...review.suggestions.map((suggestion) => `- ${escapeMaterial(suggestion)}`));
   }
   lines.push(
     "",
@@ -143,3 +147,9 @@ export function buildReviewContinuationPrompt(): string {
 export function buildReviewFormatRetryPrompt(): string {
   return "你上一条回复未调用 submit_review 工具，也未包含合法 JSON。请立即调用 submit_review 工具提交审校结论；若无法调用工具，请仅输出一个合法 JSON 对象：{\"passed\": boolean, \"summary\": string, \"issues\": string[], \"suggestions\": string[]}，不要附带其他说明文字。";
 }
+
+const correctionRule = "\n只有讲者明确撤回前述内容时才按改口合并。相邻的时间、立场或归属可以分别描述同一对象的不同方面，不能为了消除表面矛盾而删除任一信息。评审建议也须以原文为准。";
+export const faithfulOptions = {
+  polisherPrompt: POLISHER_SYSTEM_PROMPT + "\n每段保留人物关系，分清谁在引用、谁持有、谁托管、谁作决定。代词不清时保留原有歧义。哲学术语同音误识只有当本段有明确证据时才修正，不要为了消除生词而补全。外文原词及并列的中文解释均须保留。保留带有反驳和强调作用的反问，删除无意义的复读。" + correctionRule,
+  reviewerPrompt: REVIEWER_SYSTEM_PROMPT + "\n对照原文核查动作主体、对象与归属。检查是否缺失有独立含义的整句。原文自身存在歧义时，保留原词是合理的，不能要求猜测具体术语。每项打回意见提供短原文证据和对应稿文，只修明确错误。不可因原文事实存疑而指示改写事实。" + correctionRule,
+};

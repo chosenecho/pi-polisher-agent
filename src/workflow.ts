@@ -1,9 +1,4 @@
-import {
-  Agent,
-  type AgentLoopTurnUpdate,
-  type FinishTurn,
-  type ThinkingLevel,
-} from "@earendil-works/pi-agent-core";
+import type { ModelThinkingLevel as ThinkingLevel } from "@earendil-works/pi-ai";
 import {
   contentText,
   type Api,
@@ -22,7 +17,7 @@ import {
   POLISHER_SYSTEM_PROMPT,
   type ReviewResult,
 } from "./prompts.js";
-import { reviewPolishDraft, runAgentPrompt, throwIfAborted } from "./reviewer.js";
+import { reviewPolishDraft, conversation, throwIfAborted } from "./reviewer.js";
 
 export type { ReviewResult } from "./prompts.js";
 export { DEFAULT_CHUNK_SIZE, parseChunkSize } from "./chunker.js";
@@ -55,6 +50,13 @@ export interface PolishTextOptions {
   maxContinuations?: number;
   signal?: AbortSignal;
   onLoopEvent?: (event: PolishLoopEvent) => void;
+  polisherPrompt?: string;
+  reviewerPrompt?: string;
+  /** Only a contiguous, previously approved prefix can supply context after interruption. */
+  checkpoint?: {
+    prefix: ChunkPolishResult[];
+    save: (approved: ChunkPolishResult[]) => Promise<void>;
+  };
 }
 
 export interface PolishResult {
@@ -118,12 +120,20 @@ export async function polishText(
   const maxContinuations = parseMaxContinuations(options.maxContinuations);
   const textChunks = splitTranscriptIntoChunks(trimmed, { maxChunkChars: options.chunkSize });
 
-  const chunks: ChunkPolishResult[] = [];
-  let previousContext: string | undefined;
+  const prefix = options.checkpoint?.prefix ?? [];
+  const chunks = prefix.every((c, i) => c?.passed === true && c.review?.passed === true &&
+    c.chunkIndex === i + 1 && c.originalText === textChunks[i]?.text && typeof c.polishedText === "string" &&
+    c.polishedText.trim() && Number.isSafeInteger(c.attempts) && c.attempts > 0 && c.attempts <= maxAttempts)
+    ? [...prefix] : [];
+  let previousContext = chunks.length ? extractTailContext(chunks[chunks.length - 1].polishedText) : undefined;
+  let contiguous = true;
 
-  for (const chunk of textChunks) {
+  for (const chunk of textChunks.slice(chunks.length)) {
+    throwIfAborted(options.signal, "润色");
     const result = await polishSingleChunk(chunk, options, previousContext, maxAttempts, maxContinuations);
     chunks.push(result);
+    contiguous &&= result.passed;
+    if (contiguous && options.checkpoint) await options.checkpoint.save(chunks);
     previousContext = extractTailContext(result.passed ? result.polishedText : chunk.text);
   }
 
@@ -135,10 +145,6 @@ export async function polishText(
   };
 }
 
-type PendingTurn =
-  | { type: "revision"; review: ReviewResult; attempt: number }
-  | { type: "continue"; partialDraft: string };
-
 async function polishSingleChunk(
   chunk: TextChunk,
   options: PolishTextOptions,
@@ -147,160 +153,37 @@ async function polishSingleChunk(
   maxContinuations: number,
 ): Promise<ChunkPolishResult> {
   const chunkMeta = { chunkIndex: chunk.index, chunkCount: chunk.total };
-  let currentAttempt = 0;
-  let isContinuationTurn = false;
-  let accumulatedDraft = "";
-  let continuationCount = 0;
-  let lastDraft = "";
-  let lastReview: ReviewResult | undefined;
-  let pendingTurn: PendingTurn | undefined;
-  let loopError: Error | undefined;
-
-  const finishTurn: FinishTurn = async (turn, signal) => {
-    const { stopReason } = turn.message;
-    if (stopReason === "error" || stopReason === "aborted" || options.signal?.aborted) {
-      return { action: "end" };
-    }
-
-    const attempt = currentAttempt || 1;
-    const segmentText = contentText(turn.message.content);
-    accumulatedDraft = stitchContinuation(accumulatedDraft, segmentText);
-
-    if (stopReason === "length") {
-      if (continuationCount >= maxContinuations) {
-        return { action: "end" };
+  const ask = conversation(options, "润色", options.polisherPrompt ?? POLISHER_SYSTEM_PROMPT);
+  let prompt = buildPolishUserPrompt(chunk.text, { previousContext, ...chunkMeta });
+  let previousReview: ReviewResult | undefined;
+  for (let attempt = 1; ; attempt++) {
+    const emit = options.onLoopEvent;
+    emit?.({ type: "polish_start", attempt, maxAttempts, ...chunkMeta });
+    let draft = "";
+    for (let continuation = 0; ; continuation++) {
+      const message = await ask(prompt);
+      const segment = contentText(message.content);
+      draft = stitchContinuation(draft, segment);
+      if (message.stopReason !== "length" && segment.trim()) break;
+      if (continuation >= maxContinuations) {
+        throw new Error(message.stopReason === "length"
+          ? "润色输出被截断 (length)。请减小分块或提高输出上限后重试。"
+          : "模型返回内容为空，未生成润色文本。");
       }
-      continuationCount += 1;
-      isContinuationTurn = true;
-      pendingTurn = { type: "continue", partialDraft: accumulatedDraft };
-      options.onLoopEvent?.({
-        type: "continue_scheduled",
-        attempt,
-        continuation: continuationCount,
-        maxContinuations,
-        ...chunkMeta,
-      });
-      return { action: "continue" };
+      emit?.({ type: "continue_scheduled", attempt, continuation: continuation + 1, maxContinuations, ...chunkMeta });
+      prompt = buildContinuationUserPrompt(draft);
     }
-
-    const draftText = accumulatedDraft.trim();
-    if (!draftText) {
-      if (continuationCount < maxContinuations) {
-        continuationCount += 1;
-        isContinuationTurn = true;
-        pendingTurn = { type: "continue", partialDraft: "" };
-        options.onLoopEvent?.({
-          type: "continue_scheduled",
-          attempt,
-          continuation: continuationCount,
-          maxContinuations,
-          ...chunkMeta,
-        });
-        return { action: "continue" };
-      }
-      loopError = new Error("模型返回内容为空，未生成润色文本。");
-      return { action: "end" };
+    const polishedText = draft.trim();
+    emit?.({ type: "review_start", attempt, ...chunkMeta });
+    const review = await reviewPolishDraft(chunk.text, polishedText, {
+      ...options, previousContext, previousReview, ...chunkMeta, attempt, maxContinuations,
+    });
+    emit?.({ type: "review_complete", attempt, review, ...chunkMeta });
+    if (review.passed || attempt >= maxAttempts) {
+      return { chunkIndex: chunk.index, originalText: chunk.text, polishedText, attempts: attempt, passed: review.passed, review };
     }
-    accumulatedDraft = "";
-    continuationCount = 0;
-
-    lastDraft = draftText;
-    options.onLoopEvent?.({ type: "review_start", attempt, ...chunkMeta });
-
-    try {
-      const review = await reviewPolishDraft(chunk.text, draftText, {
-        models: options.models,
-        model: options.model,
-        previousContext,
-        previousReview: lastReview,
-        chunkIndex: chunk.index,
-        chunkCount: chunk.total,
-        thinkingLevel: options.thinkingLevel,
-        attempt,
-        maxContinuations,
-        signal: options.signal && signal ? AbortSignal.any([options.signal, signal]) : options.signal ?? signal,
-      });
-      lastReview = review;
-      options.onLoopEvent?.({ type: "review_complete", attempt, review, ...chunkMeta });
-
-      if (review.passed || attempt >= maxAttempts) {
-        return { action: "end" };
-      }
-
-      pendingTurn = { type: "revision", review, attempt };
-      options.onLoopEvent?.({ type: "retry_scheduled", nextAttempt: attempt + 1, maxAttempts, review, ...chunkMeta });
-      return { action: "continue" };
-    } catch (error) {
-      loopError = error instanceof Error ? error : new Error(String(error));
-      return { action: "end" };
-    }
-  };
-
-  const prepareNextTurnWithContext = async (): Promise<AgentLoopTurnUpdate | undefined> => {
-    if (!pendingTurn) return undefined;
-    const next = pendingTurn;
-    pendingTurn = undefined;
-    if (next.type === "continue") {
-      return {
-        messages: [
-          { role: "user", content: buildContinuationUserPrompt(next.partialDraft), timestamp: Date.now() },
-        ],
-      };
-    }
-    return {
-      messages: [
-        { role: "user", content: buildRevisionUserPrompt(next.review, next.attempt, chunk.text), timestamp: Date.now() },
-      ],
-    };
-  };
-
-  const agent = new Agent({
-    initialState: {
-      systemPrompt: POLISHER_SYSTEM_PROMPT,
-      model: options.model,
-      thinkingLevel: options.thinkingLevel ?? "off",
-      tools: [],
-    },
-    streamFn: options.models.streamSimple.bind(options.models),
-    finishTurn,
-    prepareNextTurnWithContext,
-  });
-
-  agent.subscribe((event) => {
-    if (event.type === "turn_start") {
-      if (!isContinuationTurn) {
-        currentAttempt += 1;
-        options.onLoopEvent?.({ type: "polish_start", attempt: currentAttempt, maxAttempts, ...chunkMeta });
-      }
-      isContinuationTurn = false;
-    }
-  });
-
-  await runAgentPrompt(
-    agent,
-    buildPolishUserPrompt(chunk.text, {
-      previousContext,
-      chunkIndex: chunk.index,
-      chunkCount: chunk.total,
-    }),
-    {
-      label: "润色",
-      signal: options.signal,
-      lengthHint: "请减小分块或提高输出上限后重试。",
-    },
-  );
-
-  if (loopError) throw loopError;
-  if (!lastDraft || !lastReview) {
-    throw new Error("润色流程异常结束，缺少最终润色稿或评审结论。");
+    emit?.({ type: "retry_scheduled", nextAttempt: attempt + 1, maxAttempts, review, ...chunkMeta });
+    previousReview = review;
+    prompt = buildRevisionUserPrompt(review, attempt, chunk.text);
   }
-
-  return {
-    chunkIndex: chunk.index,
-    originalText: chunk.text,
-    polishedText: lastDraft,
-    attempts: currentAttempt,
-    passed: lastReview.passed,
-    review: lastReview,
-  };
 }
